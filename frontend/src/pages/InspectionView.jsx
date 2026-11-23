@@ -19,6 +19,13 @@ export default function InspectionView() {
   const [crackJob, setCrackJob] = useState(null);
   const [elementJob, setElementJob] = useState(null);
 
+  // Save AI Analysis state
+  const [savedAnalysis, setSavedAnalysis] = useState(null);
+  const [saveAnalysisName, setSaveAnalysisName] = useState('');
+  const [savingAnalysis, setSavingAnalysis] = useState(false);
+  const [saveError, setSaveError] = useState(null);
+  const [saveStatus, setSaveStatus] = useState(null); // 'idle' | 'saving' | 'saved' | 'error'
+
   const [activeTab, setActiveTab] = useState('cracks');
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
@@ -26,7 +33,27 @@ export default function InspectionView() {
 
   useEffect(() => {
     loadVideos();
+    checkSavedStatus();
   }, []);
+
+  async function checkSavedStatus() {
+    if (!crackJob) return;
+    try {
+      const exists = await api.analysisExistsForJob(crackJob.job_id);
+      if (exists.exists) {
+        // Load the saved analysis to display status
+        const analyses = await api.listSavedAnalyses();
+        const saved = analyses.find((a) => a.inspection_job_id === crackJob.job_id);
+        if (saved) {
+          setSavedAnalysis(saved);
+          setSaveStatus('saved');
+        }
+      }
+    } catch (err) {
+      // Non-fatal: just means we can't check saved status
+      console.debug('Could not check saved analysis status:', err.message);
+    }
+  }
 
   async function loadVideos() {
     try {
@@ -150,6 +177,53 @@ export default function InspectionView() {
       setError(err.message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  // All three AI jobs must be completed before Save is enabled.
+  const allAiComplete =
+    crackJob?.status === 'completed' &&
+    elementJob?.status === 'completed' &&
+    materialJob?.status === 'completed';
+
+  async function saveAiAnalysis() {
+    if (!allAiComplete || !crackJob || !elementJob || !materialJob) return;
+    if (saveStatus === 'saved') return; // Prevent duplicate saves
+
+    setSavingAnalysis(true);
+    setSaveError(null);
+    setSaveStatus('saving');
+
+    const name = saveAnalysisName.trim() ||
+      `${selectedVideo.replace(/\.[^/.]+$/, '')} — AI Analysis — ${new Date().toLocaleDateString()}`;
+
+    try {
+      const framesProcessed =
+        crackJob.frames_written ||
+        elementJob.frames_written ||
+        materialJob.frames_written ||
+        0;
+
+      const saved = await api.saveAiAnalysis({
+        analysis_name: name,
+        crack_job_id: crackJob.job_id,
+        element_job_id: elementJob.job_id,
+        material_job_id: materialJob.job_id,
+        source_video_filename: crackJob.video_filename || selectedVideo,
+        frames_processed: framesProcessed,
+        inspection_date: new Date().toISOString().split('T')[0],
+      });
+
+      setSavedAnalysis(saved);
+      setSaveStatus('saved');
+      setStatusMessage(`AI analysis saved: ${saved.analysis_name}`);
+      // Refresh saved status so the dropdown in AssessmentView sees it.
+    } catch (err) {
+      setSaveError(err.message);
+      setSaveStatus('error');
+      setError(err.message);
+    } finally {
+      setSavingAnalysis(false);
     }
   }
 
@@ -294,7 +368,73 @@ export default function InspectionView() {
         </div>
       )}
 
-      {/* Step 5: Visual Inspection Viewers */}
+      {/* Step 5: Save AI Analysis */}
+      {allAiComplete && (
+        <section className="rounded-xl border border-sky-200 bg-sky-50 p-4 shadow-sm">
+          <div className="mb-3 flex items-start gap-3">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-600 font-bold text-white text-sm">
+              💾
+            </span>
+            <div>
+              <div className="text-sm font-semibold text-slate-800">Save AI Analysis</div>
+              <div className="text-[11px] text-slate-600 mt-0.5">
+                Persist all three AI results (cracks, elements, materials) as a
+                reusable analysis record linked to this inspection job.
+              </div>
+            </div>
+          </div>
+          {saveStatus === 'saved' && (
+            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800 mb-3">
+              ✓ Saved: <strong>{savedAnalysis?.analysis_name}</strong>{' '}
+              <span className="font-mono text-[10px] ml-2">({savedAnalysis?.id.slice(0,8)})</span>
+            </div>
+          )}
+          {saveStatus !== 'saved' && (
+            <form onSubmit={(e) => { e.preventDefault(); saveAiAnalysis(); }} className="space-y-2">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600">Analysis name</label>
+                <input
+                  type="text"
+                  value={saveAnalysisName}
+                  onChange={(e) => setSaveAnalysisName(e.target.value)}
+                  placeholder="e.g. Bacoor City Hall — UAV Inspection"
+                  disabled={savingAnalysis || saveStatus === 'saved'}
+                  className="w-full rounded border border-slate-300 p-1.5 text-xs focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-600 mt-1">
+                <div><span className="font-medium">Crack:</span> {crackJob?.status}</div>
+                <div><span className="font-medium">Elements:</span> {elementJob?.status}</div>
+                <div><span className="font-medium">Material:</span> {materialJob?.status}</div>
+                <div><span className="font-medium">Frames:</span> {crackJob?.frames_written}</div>
+              </div>
+              <div className="mt-2">
+                <button
+                  type="submit"
+                  disabled={savingAnalysis || saveStatus === 'saved'}
+                  className="w-full rounded-lg bg-sky-600 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50 disabled:bg-slate-300"
+                >
+                  {savingAnalysis ? 'Saving…' : saveStatus === 'saved' ? 'Analysis Saved' : 'Save AI Analysis'}
+                </button>
+              </div>
+              {saveError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-700 mt-1">
+                  {saveError}
+                </div>
+              )}
+            </form>
+          )}
+        </section>
+      )}
+
+      {!allAiComplete && crackJob && elementJob && materialJob && (
+        <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800 mb-3">
+          ⚠ Not all three AI analyses completed. Finish crack mapping, element detection,
+          and material segmentation to enable Save AI Analysis.
+        </div>
+      )}
+
+      {/* Step 6: Visual Inspection Viewers */}
       <div className="space-y-4">
         <div className="flex border-b border-slate-200">
           <button

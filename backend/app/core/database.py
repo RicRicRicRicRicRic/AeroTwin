@@ -132,6 +132,40 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_reports_assessment ON reports (assessment_id)",
     # --- Phase 6: cross-frame aggregation & global defect registry ----------
     """
+    CREATE TABLE IF NOT EXISTS saved_ai_analyses (
+        id TEXT PRIMARY KEY,
+        analysis_name TEXT NOT NULL,
+        inspection_job_id TEXT NOT NULL,
+        source_video_filename TEXT NOT NULL,
+        inspection_date TEXT NOT NULL,
+        frames_processed INTEGER NOT NULL,
+        crack_analysis_status TEXT NOT NULL,
+        element_analysis_status TEXT NOT NULL,
+        material_analysis_status TEXT NOT NULL,
+        crack_metrics TEXT,
+        element_metrics TEXT,
+        material_metrics TEXT,
+        output_manifest TEXT,
+        saved_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS saved_ai_analysis_outputs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        analysis_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        file_type TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        original_path TEXT NOT NULL,
+        frame_reference TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (analysis_id) REFERENCES saved_ai_analyses (id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_saved_ai_outputs_analysis ON saved_ai_analysis_outputs (analysis_id)",
+    # --- Phase 6: cross-frame aggregation & global defect registry ----------
+    """
     CREATE TABLE IF NOT EXISTS global_crack_defects (
         id TEXT PRIMARY KEY,
         job_id TEXT NOT NULL,
@@ -198,6 +232,11 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
         "processing_jobs",
         "metrics_json",
         "ALTER TABLE processing_jobs ADD COLUMN metrics_json TEXT",
+    ),
+    (
+        "building_profiles",
+        "ai_analysis_id",
+        "ALTER TABLE building_profiles ADD COLUMN ai_analysis_id TEXT",
     ),
 )
 

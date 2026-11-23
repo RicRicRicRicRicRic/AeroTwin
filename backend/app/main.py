@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from .api.assessment import router as assessment_router
 from .api.processing import router as processing_router
 from .api.reports import router as reports_router
+from .api.saved_analyses import router as saved_analyses_router
 from .core.config import settings
 from .core.database import get_connection, init_database
 
@@ -77,6 +78,7 @@ app.add_middleware(
 app.include_router(processing_router)
 app.include_router(assessment_router)
 app.include_router(reports_router)
+app.include_router(saved_analyses_router)
 
 
 @app.get(f"{API_PREFIX}/health", response_model=HealthResponse, tags=["health"])

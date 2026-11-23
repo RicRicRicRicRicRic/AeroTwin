@@ -105,6 +105,7 @@ class Settings:
     structural_elements_dir: Path
     crack_maps_dir: Path
     aggregated_dir: Path
+    saved_ai_analyses_dir: Path
     outputs_dir: Path
     weights_dir: Path
     host: str
@@ -138,6 +139,7 @@ class Settings:
             structural_elements_dir=data_dir / "processed" / "structural_elements",
             crack_maps_dir=data_dir / "processed" / "crack_maps",
             aggregated_dir=data_dir / "processed" / "aggregated",
+            saved_ai_analyses_dir=data_dir / "saved_ai_analyses",
             outputs_dir=data_dir / "outputs",
             weights_dir=Path(
                 os.environ.get("AEROTWIN_WEIGHTS_DIR", _default_weights_dir())
@@ -160,6 +162,7 @@ class Settings:
             self.structural_elements_dir,
             self.crack_maps_dir,
             self.aggregated_dir,
+            self.saved_ai_analyses_dir,
             self.outputs_dir / "assessments",
             self.outputs_dir / "reports",
             self.outputs_dir / "visualizations",

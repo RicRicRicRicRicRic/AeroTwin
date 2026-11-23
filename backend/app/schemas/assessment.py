@@ -48,6 +48,10 @@ class BuildingProfileCreate(BaseModel):
     num_stories: int = Field(default=1, ge=1, le=200)
     code_compliance: CodeCompliance = CodeCompliance.UNKNOWN
     notes: str | None = Field(default=None, max_length=2000)
+    ai_analysis_id: str | None = Field(
+        default=None,
+        description="Optional saved AI Analysis id linked to this building profile.",
+    )
 
 
 class BuildingProfileResponse(BuildingProfileCreate):
@@ -61,6 +65,14 @@ class SeismicCalculationRequest(BaseModel):
     """Payload for ``POST /api/assessment/calculate``."""
 
     profile_id: str = Field(min_length=1, description="Building profile to assess.")
+    ai_analysis_id: str | None = Field(
+        default=None,
+        description=(
+            "Saved AI Analysis id whose crack, element, and material metrics "
+            "supply the AI inputs for scoring. When provided, crack_job_id and "
+            "element_job_id are derived from the linked analysis."
+        ),
+    )
     crack_job_id: str | None = Field(
         default=None,
         description=(
@@ -90,6 +102,18 @@ class DefectSummary(BaseModel):
     element_damage_states: dict[str, int] | None = Field(
         default=None,
         description="Counts per element damage state (intact/minor/moderate/severe).",
+    )
+    # --- Material segmentation (DMS46) -----------------------------------
+    material_distribution: dict[str, float] | None = Field(
+        default=None,
+        description=(
+            "DMS46 class display name -> percentage (0-100) from saved material "
+            "segmentation. Keys are the 46 display names; values sum to ~100."
+        ),
+    )
+    dominant_materials: list[str] | None = Field(
+        default=None,
+        description="Top material classes by pixel percentage (descending).",
     )
 
 

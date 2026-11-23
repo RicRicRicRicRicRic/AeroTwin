@@ -49,20 +49,23 @@ logger = logging.getLogger("aerotwin.seismic")
 # ---------------------------------------------------------------------------
 # Scoring model constants (documented, fixed, deterministic)
 # ---------------------------------------------------------------------------
-#: Base weights of the six-plus-one factors (they sum to 1.0).
+#: Base weights of all factors (they sum to 1.0).
+#: Profile (building metadata) + AI (crack / element / material) factors.
 PROFILE_WEIGHTS: dict[str, float] = {
-    "age": 0.12,
-    "construction": 0.14,
-    "stories": 0.06,
+    "age": 0.10,
+    "construction": 0.12,
+    "stories": 0.05,
     "compliance": 0.08,
 }
 DEFECT_WEIGHTS: dict[str, float] = {
     "crack_intensity": 0.30,
-    "extent": 0.15,
-    "element_damage": 0.15,
+    "extent": 0.10,
+    "element_damage": 0.10,
+    "material_consistency": 0.15,
 }
-#: Weight dropped (and redistributed) when element damage states are unavailable.
-ELEMENT_WEIGHT: float = 0.15
+#: Weights redistributed when a factor is unavailable (element or material).
+ELEMENT_WEIGHT: float = 0.10
+MATERIAL_WEIGHT: float = 0.15
 
 #: Normalisation endpoints: value at which a factor reaches 1.0.
 AGE_FULL_YEARS: float = 50.0
@@ -122,6 +125,80 @@ FACTOR_ORDER: tuple[str, ...] = (
     "crack_intensity",
     "extent",
     "element_damage",
+    "material_consistency",
+)
+
+#: DMS46 material classes that strongly indicate masonry construction.
+MASONRY_MATERIALS: frozenset[str] = frozenset(
+    {
+        "Brickwork",
+        "Stone, natural",
+        "Stone, polished",
+        "Concrete",
+        "Tile",
+        "Ceramic",
+        "Cement",
+    }
+)
+#: DMS46 material classes that strongly indicate reinforced concrete.
+RC_FRAME_MATERIALS: frozenset[str] = frozenset(
+    {
+        "Concrete",
+        "Stone, natural",
+        "Stone, polished",
+        "Tile",
+    }
+)
+#: DMS46 material classes that strongly indicate steel construction.
+STEEL_MATERIALS: frozenset[str] = frozenset(
+    {
+        "Metal",
+        "Mirror",
+    }
+)
+#: Neutral / non-structural materials that should not drive vulnerability.
+NEUTRAL_MATERIALS: frozenset[str] = frozenset(
+    {
+        "Sky",
+        "Foliage",
+        "Water",
+        "Snow",
+        "Glass",
+        "Paint/plaster/enamel",
+        "Wallpaper",
+        "Fabric/cloth",
+        "Carpet/rug",
+        "Fire",
+        "Food",
+        "Fur",
+        "Gemstone/quartz",
+        "Hair",
+        "Ice",
+        "Leather",
+        "Paper",
+        "Photograph/painting",
+        "Plastic, clear",
+        "Plastic, non-clear",
+        "Rubber/latex",
+        "Sand",
+        "Skin/lips",
+        "Soil/mud",
+        "Wax",
+        "Whiteboard",
+        "Wicker",
+        "Wood",
+        "Wood, tree",
+        "Asphalt",
+        "Animal skin",
+        "Bone/teeth/horn",
+        "Cardboard",
+        "Ceiling tile",
+        "Chalkboard/blackboard",
+        "Clutter",
+        "Cork/corkboard",
+        "Engineered stone",
+        "Foil",
+    }
 )
 
 
@@ -156,6 +233,78 @@ def _element_damage_factor(states: dict[str, int]) -> float:
         for state in ELEMENT_STATE_ORDER
     )
     return weighted / (3.0 * total)
+
+
+def _material_consistency_factor(
+    distribution: dict[str, float] | None,
+    construction_type: str,
+) -> float | None:
+    """Measure agreement between visible DMS46 materials and declared construction.
+
+    Returns a 0-1 consistency score, or ``None`` when the material distribution
+    cannot support any structural conclusion (neutral treatment).
+
+    The factor is *not* a vulnerability penalty for ordinary materials (glass,
+    sky, foliage, paint, etc.). It measures whether the dominant visible
+    materials are *compatible* with the declared structural system:
+
+    * Declared rc_frame + dominant concrete → consistent (low factor value)
+    * Declared unreinforced_masonry + dominant brickwork → consistent (low)
+    * Declared steel + dominant metal → consistent (low)
+    * Declared timber + dominant wood → consistent (low)
+    * Mismatched or ambiguous → neutral (0.5)
+    * No structural materials detected → None (weight redistributed)
+
+    The returned value is inverted for scoring: higher consistency = lower
+    contribution to vulnerability (better agreement = less concern).
+    """
+    if not distribution:
+        return None
+
+    # Filter out neutral / non-structural materials for the consistency check.
+    structural = {
+        name: pct
+        for name, pct in distribution.items()
+        if name not in NEUTRAL_MATERIALS and pct > 0.0
+    }
+    if not structural:
+        return None  # No structural materials visible → neutral treatment
+
+    total_structural = sum(structural.values())
+    if total_structural <= 0:
+        return None
+
+    # Determine the dominant structural material(s).
+    dominant = max(structural, key=structural.get)
+    dominant_share = structural[dominant] / total_structural
+
+    # Map declared construction type to expected material classes.
+    expected: frozenset[str]
+    if construction_type == ConstructionType.UNREINFORCED_MASONRY:
+        expected = MASONRY_MATERIALS
+    elif construction_type == ConstructionType.RC_FRAME:
+        expected = RC_FRAME_MATERIALS
+    elif construction_type == ConstructionType.STEEL:
+        expected = STEEL_MATERIALS
+    elif construction_type == ConstructionType.TIMBER:
+        expected = frozenset({"Wood", "Wood, tree"})
+    elif construction_type == ConstructionType.REINFORCED_MASONRY:
+        expected = MASONRY_MATERIALS
+    else:
+        # UNKNOWN or ADOBE: cannot determine expected materials → neutral
+        return 0.5
+
+    # Consistency: fraction of structural pixels matching expected classes.
+    matching = sum(pct for name, pct in structural.items() if name in expected)
+    consistency = matching / total_structural if total_structural > 0 else 0.0
+
+    # Weight by dominance: if the dominant material matches, consistency is high.
+    if dominant in expected:
+        consistency = max(consistency, dominant_share)
+
+    # Invert for scoring: high consistency = low vulnerability contribution.
+    # Clamp to [0, 1].
+    return _clamp01(1.0 - consistency)
 
 
 _BASE_RECOMMENDATIONS: dict[str, str] = {
@@ -205,6 +354,29 @@ def _build_recommendations(
         recommendations.append(
             "Detected elements show severe cracking: verify load paths without delay."
         )
+    # Material consistency recommendations.
+    if summary.material_distribution:
+        dominant = (
+            max(summary.material_distribution, key=summary.material_distribution.get)
+            if summary.material_distribution
+            else None
+        )
+        if dominant and dominant not in NEUTRAL_MATERIALS:
+            recommendations.append(
+                f"Dominant visible material is {dominant}: confirm this matches the "
+                "declared structural construction type; visual material identification "
+                "is not a substitute for engineering verification."
+            )
+        if summary.material_distribution.get("Glass", 0) > 20.0:
+            recommendations.append(
+                "High glass/glazing percentage detected: verify glazing seismic "
+                "detailing and fall-out protection."
+            )
+    if summary.material_distribution is None:
+        recommendations.append(
+            "No material segmentation data available: material consistency factor "
+            "excluded from scoring (weight redistributed)."
+        )
     return recommendations
 
 
@@ -215,9 +387,9 @@ def calculate_vulnerability(
     """Compute the deterministic vulnerability score for a building.
 
     Score = 100 x sum(normalised factor x weight), rounded to 2 decimals.
-    Weights always sum to 1.0: when element damage states are unavailable the
-    element weight (0.15) is redistributed proportionally across the other
-    factors, so zero-defect and profile-only assessments stay well-defined.
+    Weights always sum to 1.0: when element damage states or material
+    distribution are unavailable, their weights are redistributed
+    proportionally across the remaining factors.
     """
     summary = defects if defects is not None else DefectSummary()
 
@@ -238,14 +410,31 @@ def calculate_vulnerability(
         ),
     }
 
+    # Material consistency factor (only when material data is available).
+    material_factor: float | None = None
+    if summary.material_distribution is not None:
+        material_factor = _material_consistency_factor(
+            summary.material_distribution, profile.construction_type
+        )
+    if material_factor is not None:
+        values["material_consistency"] = material_factor
+
     base_weights: dict[str, float] = {**PROFILE_WEIGHTS, **DEFECT_WEIGHTS}
+
+    # Determine which factors are active (have values).
+    active_names: list[str] = list(PROFILE_WEIGHTS.keys()) + [
+        "crack_intensity",
+        "extent",
+    ]
     if summary.element_damage_states is not None:
+        active_names.append("element_damage")
         values["element_damage"] = _element_damage_factor(summary.element_damage_states)
-        weights = base_weights
-    else:
-        active = [name for name in FACTOR_ORDER if name != "element_damage"]
-        active_total = sum(base_weights[name] for name in active)
-        weights = {name: base_weights[name] / active_total for name in active}
+    if material_factor is not None:
+        active_names.append("material_consistency")
+
+    # Build weights only for active factors, normalised to sum to 1.0.
+    active_total = sum(base_weights[name] for name in active_names)
+    weights = {name: base_weights[name] / active_total for name in active_names}
 
     contributions = [
         FactorContribution(
@@ -287,6 +476,7 @@ def _row_to_profile(row: Any) -> BuildingProfileResponse:
         num_stories=row["num_stories"],
         code_compliance=CodeCompliance(row["code_compliance"]),
         notes=row["notes"],
+        ai_analysis_id=row["ai_analysis_id"],
         created_at=datetime.fromisoformat(row["created_at"]),
     )
 
@@ -311,8 +501,8 @@ def create_building_profile(
             """
             INSERT INTO building_profiles (
                 id, name, structure_age_years, construction_type,
-                num_stories, code_compliance, notes, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                num_stories, code_compliance, notes, ai_analysis_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 profile_id,
@@ -322,6 +512,7 @@ def create_building_profile(
                 payload.num_stories,
                 payload.code_compliance.value,
                 payload.notes,
+                payload.ai_analysis_id,
                 created_at.isoformat(),
             ),
         )
@@ -547,14 +738,54 @@ def derive_element_damage_states(
 def aggregate_defect_metrics(
     crack_job_id: str | None,
     element_job_id: str | None,
+    ai_analysis_id: str | None = None,
     db_path: Path | None = None,
 ) -> DefectSummary:
     """Aggregate defect inputs for the scoring engine.
 
-    Crack metrics come from ``frame_defect_metrics`` rows of the crack-mapping
-    job (missing rows are treated as zero defects, with a warning); element
-    damage states are derived by intersecting the two jobs' stored masks.
+    When ``ai_analysis_id`` is provided, crack, element, and material metrics
+    are read from the saved AI analysis record (durable outputs). Otherwise,
+    crack metrics come from ``frame_defect_metrics`` rows and element damage
+    states are derived by intersecting the two jobs' stored masks.
     """
+    # --- Saved AI Analysis path (durable outputs) ------------------------
+    if ai_analysis_id:
+        from ..services.saved_analysis_service import get_saved_analysis
+
+        saved = get_saved_analysis(ai_analysis_id, db_path)
+        if saved is None:
+            logger.warning(
+                "Saved AI analysis %s not found; falling back to job-based metrics.",
+                ai_analysis_id,
+            )
+        else:
+            crack_metrics = saved.get("crack_metrics") or {}
+            element_metrics = saved.get("element_metrics") or {}
+            material_metrics = saved.get("material_metrics") or {}
+
+            crack_summary = crack_metrics.get("summary", {}) if isinstance(crack_metrics, dict) else {}
+            defect_summary = DefectSummary(
+                frames_analyzed=int(crack_summary.get("frames_analyzed", 0) or 0),
+                frames_with_cracks=int(crack_summary.get("frames_with_cracks", 0) or 0),
+                mean_area_ratio=float(crack_summary.get("mean_area_ratio", 0.0) or 0.0),
+                mean_width_px=float(crack_summary.get("mean_width_px", 0.0) or 0.0),
+                mean_length_px=float(crack_summary.get("mean_crack_length_px", 0.0) or 0.0),
+                longest_crack_px=float(crack_summary.get("longest_crack_px", 0.0) or 0.0),
+                total_crack_pixels=int(crack_summary.get("total_crack_pixels", 0) or 0),
+            )
+
+            element_states: dict[str, int] | None = None
+            if isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
+                total_elements = sum(element_metrics.get("elements_by_label", {}).values())
+                if total_elements > 0:
+                    element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
+            defect_summary.element_damage_states = element_states
+
+            defect_summary.material_distribution = None
+            defect_summary.dominant_materials = None
+            return defect_summary
+
+    # --- Job-based path (original behavior) ------------------------------
     rows = fetch_job_metrics(crack_job_id, db_path) if crack_job_id else []
     if crack_job_id and not rows:
         logger.warning(
@@ -617,7 +848,10 @@ def run_seismic_assessment_job(
             if job_id and get_job_record(job_id, db_path) is None:
                 raise ValueError(f"Unknown {job_label}: {job_id}")
         defect_summary = aggregate_defect_metrics(
-            params.crack_job_id, params.element_job_id, db_path
+            params.crack_job_id,
+            params.element_job_id,
+            ai_analysis_id=params.ai_analysis_id,
+            db_path=db_path,
         )
         result = calculate_vulnerability(profile, defect_summary)
         processing_time = time.perf_counter() - timer

@@ -97,6 +97,11 @@ async def calculate_assessment(
         )
     except ProfileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    # If ai_analysis_id is not explicitly provided, inherit it from the profile.
+    ai_analysis_id = request.ai_analysis_id or profile.ai_analysis_id
+
+    # Validate any explicitly provided job references.
     for label, job_id in (
         ("crack_job_id", request.crack_job_id),
         ("element_job_id", request.element_job_id),
@@ -108,6 +113,31 @@ async def calculate_assessment(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Unknown {label}: {job_id}",
                 )
+
+    # When an ai_analysis_id is in play (from request or profile), verify it
+    # exists and resolve its job ids if crack/element job ids were not given.
+    if ai_analysis_id:
+        from ..services.saved_analysis_service import get_saved_analysis
+
+        saved = await run_in_threadpool(get_saved_analysis, ai_analysis_id)
+        if saved is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown saved AI analysis: {ai_analysis_id}",
+            )
+        if not request.crack_job_id:
+            request = SeismicCalculationRequest(
+                **{
+                    **request.model_dump(),
+                    "crack_job_id": saved["inspection_job_id"],
+                    "ai_analysis_id": ai_analysis_id,
+                }
+            )
+        else:
+            request = SeismicCalculationRequest(
+                **{**request.model_dump(), "ai_analysis_id": ai_analysis_id}
+            )
+
     assessment_id = await run_in_threadpool(
         seismic_calculator.create_assessment, profile, request
     )

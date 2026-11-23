@@ -258,6 +258,17 @@ export const api = {
     }),
   getAggregation: (jobId) => request(`/api/processing/aggregations/${encodeURIComponent(jobId)}`),
 
+  // --- saved AI analyses ----------------------------------------------------
+  listSavedAnalyses: () => request('/api/saved-analyses/'),
+  getSavedAnalysis: (analysisId) =>
+    request(`/api/saved-analyses/${encodeURIComponent(analysisId)}`),
+  getSavedAnalysisOutputs: (analysisId) =>
+    request(`/api/saved-analyses/${encodeURIComponent(analysisId)}/outputs`),
+  saveAiAnalysis: (payload) =>
+    request('/api/saved-analyses/', { method: 'POST', body: payload }),
+  analysisExistsForJob: (crackJobId) =>
+    request(`/api/saved-analyses/job/${encodeURIComponent(crackJobId)}/exists`),
+
   // --- building profiles & assessments ------------------------------------
   listProfiles: () => request('/api/assessment/profiles'),
   createProfile: (payload) =>
@@ -267,20 +278,22 @@ export const api = {
   // Page-facing aliases (AssessmentView call signatures).
   listBuildingProfiles: () => api.listProfiles(),
   createBuildingProfile: (payload) => api.createProfile(payload),
-  createAssessment: ({ building_profile_id, profile_id, crack_job_id, element_job_id } = {}) =>
+  createAssessment: ({ building_profile_id, profile_id, crack_job_id, element_job_id, ai_analysis_id } = {}) =>
     api.startAssessment({
       profileId: profile_id || building_profile_id,
       crackJobId: crack_job_id,
       elementJobId: element_job_id,
+      aiAnalysisId: ai_analysis_id,
     }),
 
-  startAssessment: ({ profileId, crackJobId, elementJobId }) =>
+  startAssessment: ({ profileId, crackJobId, elementJobId, aiAnalysisId }) =>
     request('/api/assessment/calculate', {
       method: 'POST',
       body: compact({
         profile_id: profileId,
         crack_job_id: crackJobId,
         element_job_id: elementJobId,
+        ai_analysis_id: aiAnalysisId,
       }),
     }),
   listAssessments: (limit = 25) => request(`/api/assessment/assessments${query({ limit })}`),

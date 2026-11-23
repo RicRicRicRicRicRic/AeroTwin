@@ -30,6 +30,7 @@ function buildProfilePayload(form) {
     num_stories: Number(form.stories) || 1,
     code_compliance: complianceMap[form.code_compliance] || 'unknown',
     notes: form.address ? `Address: ${form.address}` : undefined,
+    ai_analysis_id: form.ai_analysis_id || undefined,
   };
 }
 
@@ -38,6 +39,7 @@ export default function AssessmentView() {
   const [selectedProfileId, setSelectedProfileId] = useState('');
   const [assessments, setAssessments] = useState([]);
   const [selectedAssessment, setSelectedAssessment] = useState(null);
+  const [savedAnalyses, setSavedAnalyses] = useState([]);
 
   // New profile form
   const [profileForm, setProfileForm] = useState({
@@ -47,6 +49,7 @@ export default function AssessmentView() {
     year_built: 1985,
     stories: 12,
     code_compliance: 'moderate',
+    ai_analysis_id: '',
   });
 
   // Defect summary input
@@ -64,6 +67,7 @@ export default function AssessmentView() {
 
   useEffect(() => {
     loadInitialData();
+    loadSavedAnalyses();
   }, []);
 
   async function loadInitialData() {
@@ -81,6 +85,15 @@ export default function AssessmentView() {
     }
   }
 
+  async function loadSavedAnalyses() {
+    try {
+      const list = await api.listSavedAnalyses().catch(() => []);
+      setSavedAnalyses(Array.isArray(list) ? list : []);
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
   async function handleCreateProfile(e) {
     e.preventDefault();
     setBusy(true);
@@ -90,6 +103,8 @@ export default function AssessmentView() {
       setProfiles((prev) => [created, ...prev]);
       setSelectedProfileId(created.id);
       setStatusMessage(`Created profile: ${created.name}`);
+      // Refresh saved analyses so future profiles see the latest list.
+      loadSavedAnalyses();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -247,6 +262,42 @@ export default function AssessmentView() {
                     />
                   </div>
                 </div>
+
+                {/* Select Saved AI Analysis */}
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Select Saved AI Analysis
+                  </label>
+                  <select
+                    value={profileForm.ai_analysis_id}
+                    onChange={(e) =>
+                      setProfileForm({ ...profileForm, ai_analysis_id: e.target.value })
+                    }
+                    disabled={busy}
+                    className="w-full rounded border border-slate-300 p-1.5 text-xs focus:ring-2 focus:ring-sky-500"
+                  >
+                    <option value="">-- No AI Analysis Linked --</option>
+                    {savedAnalyses.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.analysis_name} — {a.inspection_date}{' '}
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          ({a.source_video_filename} · {a.frames_processed} frames)
+                        </span>
+                      </option>
+                    ))}
+                  </select>
+                  {savedAnalyses.length === 0 && (
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      No completed saved AI analyses available. Save one from the Inspection Pipeline first.
+                    </p>
+                  )}
+                  {profileForm.ai_analysis_id && (
+                    <div className="mt-1 text-[10px] text-sky-600 font-medium">
+                      Linked: {savedAnalyses.find((a) => a.id === profileForm.ai_analysis_id)?.analysis_name}
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="submit"
                   disabled={busy}
