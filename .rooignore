@@ -1,0 +1,15 @@
+node_modules/
+venv/
+.venv/
+__pycache__/
+.next/
+dist/
+build/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+*.pt
+*.onnx
+*.mp4
+*.csv
+*.log

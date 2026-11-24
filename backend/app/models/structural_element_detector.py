@@ -38,6 +38,7 @@ from ..schemas.processing import (
     ElementDetectionRequest,
     JobStatus,
 )
+from ..services.crack_mapper import render_element_overlay
 from ..services.uav_preprocessor import list_run_frames
 from .base import (
     ModelWeightsMissingError,
@@ -299,9 +300,29 @@ def run_element_detection_job(
             frame_timer = time.perf_counter()
             mask, elements = detector.detect(image)
             frame_times.append(time.perf_counter() - frame_timer)
-            mask_path = out_dir / f"mask_{frame_path.stem.removeprefix('frame_')}.png"
+            frame_id = frame_path.stem.removeprefix("frame_")
+
+            # Save raw class-index mask (internal, for inference/calculations)
+            mask_path = out_dir / f"mask_{frame_id}.png"
             if not cv2.imwrite(str(mask_path), mask.astype(np.uint8)):
                 raise RuntimeError(f"Failed to write mask: {mask_path}")
+
+            # Save original frame copy
+            frame_copy_path = out_dir / f"frame_{frame_id}.jpg"
+            if not cv2.imwrite(str(frame_copy_path), image):
+                logger.warning(f"Failed to write original frame copy: {frame_copy_path}")
+
+            # Generate and save color overlay visualization (the final visual result)
+            overlay_path = out_dir / f"element_{frame_id}.jpg"
+            if elements:
+                overlay = render_element_overlay(image, mask)
+                # Annotate with labels and confidences
+                overlay = _annotate_element_overlay(overlay, elements)
+            else:
+                overlay = _annotate_no_detections(image)
+            if not cv2.imwrite(str(overlay_path), overlay):
+                logger.warning(f"Failed to write element overlay: {overlay_path}")
+            
             detections.append(
                 {"frame": frame_path.name, "elements": [element.model_dump() for element in elements]}
             )
@@ -375,3 +396,70 @@ def run_element_detection_job(
             db_path,
         )
         logger.exception("Element detection job %s failed", job_id)
+
+
+def _annotate_element_overlay(
+    overlay: np.ndarray, elements: list[DetectedElement]
+) -> np.ndarray:
+    """Draw class labels and confidence values on an element overlay image.
+
+    Modifies *overlay* in place and returns it.
+    """
+    for element in elements:
+        x, y = element.x, element.y
+        label_text = f"{element.label} {element.confidence:.2f}"
+        # Draw label background
+        (text_w, text_h), _ = cv2.getTextSize(
+            label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
+        )
+        cv2.rectangle(
+            overlay,
+            (x, max(y - text_h - 4, 0)),
+            (x + text_w, y),
+            (0, 0, 0),
+            -1,
+        )
+        # Draw label text
+        cv2.putText(
+            overlay,
+            label_text,
+            (x, max(y - 6, 12)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+    return overlay
+
+
+def _annotate_no_detections(image: np.ndarray) -> np.ndarray:
+    """Return the original frame with a 'No elements detected' annotation."""
+    annotated = image.copy()
+    h, w = annotated.shape[:2]
+    text = "No elements detected"
+    (text_w, text_h), _ = cv2.getTextSize(
+        text, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2
+    )
+    # Center the text
+    x = max((w - text_w) // 2, 10)
+    y = max((h + text_h) // 2, 30)
+    # Draw background
+    cv2.rectangle(
+        annotated,
+        (x - 8, y - text_h - 8),
+        (x + text_w + 8, y + 8),
+        (0, 0, 0),
+        -1,
+    )
+    cv2.putText(
+        annotated,
+        text,
+        (x, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    return annotated

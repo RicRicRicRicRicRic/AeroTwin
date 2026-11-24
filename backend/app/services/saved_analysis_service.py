@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import uuid
 from datetime import datetime, timezone
@@ -31,8 +32,15 @@ from ..core.database import get_connection
 
 logger = logging.getLogger("aerotwin.saved_analysis")
 
-#: Subdirectory layout under each saved analysis.
-_CATEGORY_SUBDIRS: tuple[str, ...] = ("crack", "elements", "materials", "frames", "metadata")
+#: Subdirectory layout under each saved analysis (new visual-result structure).
+_CATEGORY_SUBDIRS: tuple[str, ...] = (
+    "frames",
+    "visual_results",
+    "visual_results/crack",
+    "visual_results/element",
+    "visual_results/material",
+    "metadata",
+)
 
 #: File categories used when registering output references.
 _CATEGORY_CRACK = "crack"
@@ -44,6 +52,21 @@ _CATEGORY_METADATA = "metadata"
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+#: Frame index regex for extracting frame numbers from filenames.
+_FRAME_INDEX_RE = re.compile(r"(\d+)")
+
+
+def _frame_index_from_filename(filename: str) -> int:
+    """Extract trailing numeric frame index from a filename (frame_000042.jpg -> 42)."""
+    digits = _FRAME_INDEX_RE.findall(Path(filename).stem)
+    if not digits:
+        return 0
+    try:
+        return int(digits[-1])
+    except (TypeError, ValueError):
+        return 0
 
 
 def _ensure_analysis_dir(analysis_id: str) -> Path:
@@ -79,23 +102,31 @@ def _job_output_dir(job_id: str, db_path: Path | None = None) -> Path | None:
 
 
 def _gather_job_outputs(job_id: str, category: str, db_path: Path | None = None) -> list[tuple[str, Path, str]]:
-    """Return (relative_path, original_path, file_type) tuples for a job's outputs."""
+    """Return (relative_path, original_path, file_type) tuples for a job's outputs.
+
+    Only collects files that are final visual results (overlays, original frames)
+    — raw masks are intentionally excluded.
+    """
     out_dir = _job_output_dir(job_id, db_path)
     if out_dir is None or not out_dir.is_dir():
         return []
 
-    results: list[tuple[str, Path, str]] = []
-    prefix_map = {
-        "crack": ("crack_mask_", "crack_overlay_", "metrics.json", "manifest.json"),
-        "element": ("mask_", "elements.json", "metrics.json", "manifest.json"),
-        "material": ("mask_", "manifest.json"),
+    # Prefixes for final visual results (not raw masks)
+    visual_prefixes = {
+        "crack": ("crack_overlay_", "frame_", "metrics.json", "manifest.json"),
+        "element": ("element_", "frame_", "elements.json", "metrics.json", "manifest.json"),
+        "material": ("material_", "frame_", "manifest.json"),
     }
-    prefixes = prefix_map.get(category, ())
+    prefixes = visual_prefixes.get(category, ())
 
+    results: list[tuple[str, Path, str]] = []
     for path in sorted(out_dir.iterdir()):
         if not path.is_file():
             continue
         name = path.name
+        # Skip raw mask files
+        if name.startswith("mask_"):
+            continue
         matches = any(name.startswith(p) or name == p for p in prefixes)
         if matches:
             rel = _relative_within_data_dir(path)
@@ -164,23 +195,42 @@ def save_ai_analysis(
         "element_job_id": element_job_id,
         "material_job_id": material_job_id,
         "saved_at": now.isoformat(),
+        "frames": [],
         "categories": {},
     }
 
     analysis_root = _ensure_analysis_dir(analysis_id)
     output_records: list[dict[str, Any]] = []
 
+    # Gather outputs per category from job output directories
+    category_outputs: dict[str, list[tuple[str, Path, str]]] = {}
     for category, job_id in (
         (_CATEGORY_CRACK, crack_job_id),
         (_CATEGORY_ELEMENT, element_job_id),
         (_CATEGORY_MATERIAL, material_job_id),
     ):
         outputs = _gather_job_outputs(job_id, category, db_path)
-        cat_dir = analysis_root / category
+        category_outputs[category] = outputs
         manifest["categories"][category] = []
 
+    # Build per-frame index: map frame index -> paths to all visual results
+    frame_entries: dict[int, dict[str, Any]] = {}
+
+    for category, outputs in category_outputs.items():
         for relative_path, original_path, file_type in outputs:
-            dest = cat_dir / Path(original_path).name
+            frame_idx = _frame_index_from_filename(Path(original_path).stem)
+            if frame_idx not in frame_entries:
+                frame_entries[frame_idx] = {
+                    "frame_index": frame_idx,
+                    "original_frame_path": None,
+                    "crack_visualization_path": None,
+                    "element_visualization_path": None,
+                    "material_visualization_path": None,
+                }
+
+            dest_dir = analysis_root / "visual_results" / category
+            dest = dest_dir / Path(original_path).name
+
             try:
                 _copy_file(original_path, dest)
                 dest_rel = _relative_within_data_dir(dest)
@@ -202,15 +252,37 @@ def save_ai_analysis(
                         "frame_reference": Path(original_path).stem,
                     }
                 )
+
+                # Map to the appropriate frame entry field
+                stem = Path(original_path).stem
+                if category == _CATEGORY_FRAME:
+                    frame_entries[frame_idx]["original_frame_path"] = dest_rel
+                elif category == _CATEGORY_CRACK and stem.startswith("crack_overlay_"):
+                    frame_entries[frame_idx]["crack_visualization_path"] = dest_rel
+                elif category == _CATEGORY_ELEMENT and stem.startswith("element_"):
+                    frame_entries[frame_idx]["element_visualization_path"] = dest_rel
+                elif category == _CATEGORY_MATERIAL and stem.startswith("material_"):
+                    frame_entries[frame_idx]["material_visualization_path"] = dest_rel
+
             except OSError as exc:
                 logger.warning("Failed to copy %s -> %s: %s", original_path, dest, exc)
 
+    # Save original frames: copy from crack job output (contains frame_*.jpg copies)
     frames_src = _job_output_dir(crack_job_id, db_path)
     if frames_src and frames_src.is_dir():
         frames_dir = analysis_root / "frames"
         frame_refs: list[str] = []
         for path in sorted(frames_src.iterdir()):
-            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"} and path.stem.startswith("frame_"):
+                frame_idx = _frame_index_from_filename(path.stem)
+                if frame_idx not in frame_entries:
+                    frame_entries[frame_idx] = {
+                        "frame_index": frame_idx,
+                        "original_frame_path": None,
+                        "crack_visualization_path": None,
+                        "element_visualization_path": None,
+                        "material_visualization_path": None,
+                    }
                 dest = frames_dir / path.name
                 try:
                     _copy_file(path, dest)
@@ -227,9 +299,15 @@ def save_ai_analysis(
                         }
                     )
                     frame_refs.append(dest_rel)
+                    if frame_idx in frame_entries:
+                        frame_entries[frame_idx]["original_frame_path"] = dest_rel
                 except OSError as exc:
                     logger.warning("Failed to copy frame %s: %s", path, exc)
         manifest["categories"]["frames"] = frame_refs
+
+    # Build ordered frames list
+    frames_list = [frame_entries[idx] for idx in sorted(frame_entries.keys())]
+    manifest["frames"] = frames_list
 
     manifest_path = analysis_root / "metadata" / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")

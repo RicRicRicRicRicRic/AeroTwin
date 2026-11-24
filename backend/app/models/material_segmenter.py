@@ -402,20 +402,58 @@ def run_material_segmentation_job(
     root = output_root if output_root is not None else settings.material_masks_dir
     out_dir = root / frames_run_dir.parent.name / f"job_{job_id[:8]}"
     try:
+        from ..services.crack_mapper import render_material_overlay
+
         frames = list_run_frames(frames_run_dir)
         segmenter = MaterialSegmenter(tile_size=params.tile_size or DEFAULT_TILE_SIZE)
         out_dir.mkdir(parents=True, exist_ok=False)
         frame_times: list[float] = []
+        all_material_distributions: dict[str, dict[str, float]] = {}
         for frame_path in frames:
             image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
             if image is None:
                 raise RuntimeError(f"Unreadable frame image: {frame_path.name}")
             frame_timer = time.perf_counter()
-            mask = segmenter.predict(image)   # Raw DMS46 class IDs 0-45
+            dms46_mask = segmenter.predict(image)   # Raw DMS46 class IDs 0-45
+            local_mask = segmenter.predict_local(image)  # Local class indices 0-5
             frame_times.append(time.perf_counter() - frame_timer)
-            mask_path = out_dir / f"mask_{frame_path.stem.removeprefix('frame_')}.png"
-            if not cv2.imwrite(str(mask_path), mask.astype(np.uint8)):
+            frame_id = frame_path.stem.removeprefix("frame_")
+
+            # Save raw class-index mask (internal, for inference/calculations)
+            mask_path = out_dir / f"mask_{frame_id}.png"
+            if not cv2.imwrite(str(mask_path), dms46_mask.astype(np.uint8)):
                 raise RuntimeError(f"Failed to write mask: {mask_path}")
+
+            # Save original frame copy
+            frame_copy_path = out_dir / f"frame_{frame_id}.jpg"
+            if not cv2.imwrite(str(frame_copy_path), image):
+                logger.warning(f"Failed to write original frame copy: {frame_copy_path}")
+
+            # Generate and save color overlay visualization (the final visual result)
+            overlay_path = out_dir / f"material_{frame_id}.jpg"
+            overlay = render_material_overlay(image, dms46_mask)
+            if not cv2.imwrite(str(overlay_path), overlay):
+                logger.warning(f"Failed to write material overlay: {overlay_path}")
+
+            # Compute per-frame material distribution using DMS46 display names
+            # (expected by the seismic calculator's material consistency factor).
+            _LOCAL_TO_DMS46_DISPLAY = {
+                1: "Concrete",
+                2: "Metal",
+                3: "Glass",
+                4: "Brickwork",
+                5: "Tile",
+            }
+            unique, counts = np.unique(local_mask, return_counts=True)
+            total = local_mask.size
+            dist = {
+                _LOCAL_TO_DMS46_DISPLAY.get(int(uid), MATERIAL_CLASSES[int(uid)]): float(
+                    int(c) / total * 100.0
+                )
+                for uid, c in zip(unique, counts)
+                if int(uid) > 0  # Skip background
+            }
+            all_material_distributions[frame_id] = dist
         processing_time = time.perf_counter() - timer
         completed_at = datetime.now(timezone.utc)
         manifest = AnalysisRunManifest(
@@ -438,12 +476,22 @@ def run_material_segmentation_job(
         (out_dir / "manifest.json").write_text(
             manifest.model_dump_json(indent=2), encoding="utf-8"
         )
+        # Aggregate material distribution across all frames (mean percentage)
+        agg_dist: dict[str, float] = {}
+        for frame_dist in all_material_distributions.values():
+            for mat_name, pct in frame_dist.items():
+                agg_dist[mat_name] = agg_dist.get(mat_name, 0.0) + pct
+        if agg_dist:
+            n_frames = len(all_material_distributions)
+            agg_dist = {k: round(v / n_frames, 4) for k, v in agg_dist.items()}
         metrics = {
             "frames_processed": len(frames),
             "mean_frame_inference_seconds": float(np.mean(frame_times)) if frame_times else 0.0,
             "total_inference_seconds": float(np.sum(frame_times)) if frame_times else 0.0,
             "device": str(segmenter.device),
             "class_names": list(DMS46_CLASS_DISPLAY_NAMES),
+            "material_distribution": agg_dist,
+            "material_distributions_per_frame": all_material_distributions,
         }
         update_job_record(
             job_id,

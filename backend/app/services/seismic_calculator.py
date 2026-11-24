@@ -750,7 +750,7 @@ def aggregate_defect_metrics(
     """
     # --- Saved AI Analysis path (durable outputs) ------------------------
     if ai_analysis_id:
-        from ..services.saved_analysis_service import get_saved_analysis
+        from ..services.saved_analysis_service import get_saved_analysis, get_analysis_outputs
 
         saved = get_saved_analysis(ai_analysis_id, db_path)
         if saved is None:
@@ -763,7 +763,36 @@ def aggregate_defect_metrics(
             element_metrics = saved.get("element_metrics") or {}
             material_metrics = saved.get("material_metrics") or {}
 
-            crack_summary = crack_metrics.get("summary", {}) if isinstance(crack_metrics, dict) else {}
+            crack_summary = crack_metrics if isinstance(crack_metrics, dict) else {}
+            outputs = get_analysis_outputs(ai_analysis_id, db_path)
+            output_map: dict[str, list[dict[str, Any]]] = {}
+            for out in outputs:
+                cat = out["category"]
+                if cat not in output_map:
+                    output_map[cat] = []
+                output_map[cat].append(
+                    {
+                        "relative_path": out["relative_path"],
+                        "original_path": out["original_path"],
+                        "file_type": out["file_type"],
+                    }
+                )
+            # Use deduplicated unique crack defect count from aggregator if available
+            unique_crack_defects = 0
+            raw_crack_observations = crack_summary.get("frames_analyzed", 0) or 0
+            if "crack" in output_map:
+                raw_crack_observations = len(output_map["crack"])
+            # Try to get unique defect count from the saved analysis metadata if present
+            try:
+                _meta = get_saved_analysis(ai_analysis_id, db_path)
+                if _meta and _meta.get("output_manifest"):
+                    manifest = json.loads(_meta["output_manifest"]) if isinstance(_meta["output_manifest"], str) else _meta["output_manifest"]
+                    if isinstance(manifest, dict) and manifest.get("unique_crack_defects") is not None:
+                        unique_crack_defects = manifest["unique_crack_defects"]
+                    elif isinstance(manifest, dict) and manifest.get("raw_crack_observations") is not None:
+                        raw_crack_observations = manifest["raw_crack_observations"]
+            except Exception:
+                pass
             defect_summary = DefectSummary(
                 frames_analyzed=int(crack_summary.get("frames_analyzed", 0) or 0),
                 frames_with_cracks=int(crack_summary.get("frames_with_cracks", 0) or 0),
@@ -772,17 +801,88 @@ def aggregate_defect_metrics(
                 mean_length_px=float(crack_summary.get("mean_crack_length_px", 0.0) or 0.0),
                 longest_crack_px=float(crack_summary.get("longest_crack_px", 0.0) or 0.0),
                 total_crack_pixels=int(crack_summary.get("total_crack_pixels", 0) or 0),
+                unique_crack_defects=unique_crack_defects,
+                raw_crack_observations=raw_crack_observations,
             )
 
             element_states: dict[str, int] | None = None
-            if isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
+            # Try to derive element damage states from the saved element outputs
+            if "elements" in output_map:
+                elem_base = Path(output_map["elements"][0]["original_path"]).parent.parent / "elements"
+                if elem_base.is_dir():
+                    # Use the derive_element_damage_states function with the saved analysis paths
+                    from ..services.seismic_calculator import derive_element_damage_states as _derive
+
+                    # Get the crack output dir from the saved analysis outputs
+                    crack_output_dir = None
+                    for out in outputs:
+                        if out["category"] == "crack":
+                            # Find the crack output directory
+                            crack_rel = out["relative_path"]
+                            break
+                    # Try to find crack output from the analysis root
+                    import os
+                    analysis_root = settings.saved_ai_analyses_dir / ai_analysis_id
+                    if analysis_root.is_dir():
+                        possible_crack = analysis_root / "crack"
+                        if possible_crack.is_dir():
+                            crack_output_dir = possible_crack
+
+                    if crack_output_dir is not None and elem_base.is_dir():
+                        element_states = _derive(elem_base, crack_output_dir)
+                    elif crack_output_dir is None and elem_base.is_dir():
+                        # No crack output available - all elements are "intact" by default
+                        total_elements = 0
+                        for epath in elem_base.glob("mask_*.png"):
+                            total_elements += 1
+                        if total_elements > 0:
+                            element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
+                if element_states is None:
+                    # Fallback: check element_metrics for elements_by_label
+                    if isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
+                        total_elements = sum(element_metrics.get("elements_by_label", {}).values())
+                        if total_elements > 0:
+                            element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
+            elif isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
                 total_elements = sum(element_metrics.get("elements_by_label", {}).values())
                 if total_elements > 0:
                     element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
             defect_summary.element_damage_states = element_states
 
-            defect_summary.material_distribution = None
+            # Material distribution from saved AI analysis
+            if isinstance(material_metrics, dict) and material_metrics.get("material_distribution"):
+                defect_summary.material_distribution = material_metrics["material_distribution"]
+            elif isinstance(material_metrics, dict) and material_metrics.get("dominant_materials"):
+                defect_summary.material_distribution = material_metrics["dominant_materials"]
+            else:
+                # Try to construct material distribution from the output map
+                mat_dist: dict[str, float] = {}
+                if "material" in output_map:
+                    # Read manifest to get material percentages per frame
+                    for out in outputs:
+                        mpath = Path(out["original_path"]).parent / "manifest.json"
+                        if mpath.is_file():
+                            try:
+                                with open(mpath, encoding="utf-8") as f:
+                                    manifest = json.load(f)
+                                # Aggregate material percentages across frames
+                                for frame_id, frame_mats in manifest.get("categories", {}).get("material", {}).items():
+                                    for mat_name, mat_pct in frame_mats.items():
+                                        if isinstance(mat_pct, (int, float)) and mat_pct > 0:
+                                            mat_dist[mat_name] = mat_dist.get(mat_name, 0.0) + float(mat_pct)
+                            except (json.JSONDecodeError, OSError):
+                                pass
+                if mat_dist:
+                    # Normalize to sum to 100
+                    total = sum(mat_dist.values())
+                    if total > 0:
+                        defect_summary.material_distribution = {k: v / total * 100.0 for k, v in mat_dist.items()}
+                else:
+                    defect_summary.material_distribution = None
             defect_summary.dominant_materials = None
+            if defect_summary.material_distribution:
+                dom = max(defect_summary.material_distribution, key=defect_summary.material_distribution.get)
+                defect_summary.dominant_materials = [dom]
             return defect_summary
 
     # --- Job-based path (original behavior) ------------------------------

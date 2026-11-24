@@ -66,6 +66,177 @@ def render_crack_overlay(frame_bgr: np.ndarray, crack_mask: np.ndarray) -> np.nd
     return np.clip(overlay, 0, 255).astype(np.uint8)
 
 
+def render_element_overlay(frame_bgr: np.ndarray, element_mask: np.ndarray) -> np.ndarray:
+    """Render a colorized overlay of structural element detection mask.
+    
+    The element_mask contains local class indices (1=window, 2=door, 3=column, 4=wall, 5=beam).
+    Each class gets a distinct color. Background (0) is left original.
+    
+    Returns:
+        BGR overlay image with colorized element masks blended over the frame.
+    """
+    # Color palette for element classes (BGR format, as used by OpenCV)
+    # Index 0 is background - we'll leave it original
+    # Classes: 1=window, 2=door, 3=column, 4=wall, 5=beam
+    element_colors_bgr = [
+        (0, 0, 0),              # 0: background (transparent/keep original)
+        (255, 0, 0),            # 1: window - red
+        (0, 255, 0),            # 2: door - green
+        (0, 0, 255),            # 3: column - blue
+        (255, 255, 0),          # 4: wall - yellow
+        (255, 0, 255),          # 5: beam - magenta
+    ]
+    
+    # Ensure mask is uint8
+    mask = np.asarray(element_mask, dtype=np.uint8)
+    
+    # Initialize output as a copy of the frame
+    overlay = frame_bgr.copy()
+    
+    # Apply colors for each class (except background=0)
+    for local_idx, color in enumerate(element_colors_bgr[1:], start=1):
+        # Create a boolean mask for this class
+        class_mask = (mask == local_idx)
+        if class_mask.any():
+            # Apply color to the overlay where this class exists
+            overlay[class_mask] = color
+    
+    return overlay
+
+
+def render_material_overlay(frame_bgr: np.ndarray, material_mask: np.ndarray, alpha: float = 0.35) -> np.ndarray:
+    """Render a colorized overlay of material segmentation mask blended over the original frame.
+    
+    The material_mask contains DMS46 class IDs (0-45). Classes are mapped to local indices
+    via DMS46_TO_LOCAL, and each class has a distinct color from DMS46_CLASS_COLOURS.
+    
+    Args:
+        frame_bgr: Original BGR frame
+        material_mask: HxW int64 array of DMS46 class IDs (0-45)
+        alpha: Transparency factor for blending (0=original only, 1=mask only)
+    
+    Returns:
+        BGR overlay image with colorized material segmentation blended over the frame.
+    """
+    from ..models.material_segmenter import DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
+    
+    # Build a lookup table: DMS46 class ID -> BGR color
+    lut_bgr = [None] * 46  # One entry per possible DMS46 class ID
+    
+    for dms46_id, local_id in DMS46_TO_LOCAL.items():
+        if local_id > 0 and dms46_id < 46 and dms46_id < len(DMS46_CLASS_COLOURS):
+            color = DMS46_CLASS_COLOURS[dms46_id]  # (R, G, B) tuple for this DMS46 class
+            # OpenCV uses BGR
+            lut_bgr[dms46_id] = (color[2], color[1], color[0])  # Convert RGB to BGR
+    
+    # Initialize overlay as a copy of the frame
+    overlay = frame_bgr.copy().astype(np.float32)
+    
+    # Apply colors per pixel using the LUT
+    mask_uint8 = material_mask.astype(np.uint8)
+    
+    for dms46_id in range(46):
+        if lut_bgr[dms46_id] is not None:
+            class_pixels = (mask_uint8 == dms46_id)
+            if class_pixels.any():
+                overlay[class_pixels] = (
+                    (1.0 - alpha) * overlay[class_pixels] + alpha * np.asarray(lut_bgr[dms46_id], dtype=np.float32)
+                )
+    
+    # Convert back to uint8
+    overlay = np.clip(overlay, 0, 255).astype(np.uint8)
+    return overlay
+
+
+def render_colorized_mask(material_mask: np.ndarray) -> np.ndarray:
+    """Create a colorized visualization of a material segmentation mask.
+    
+    The output is an RGB image where each pixel color corresponds to its DMS46 class ID.
+    This is useful for display/legend generation without needing the original frame.
+    
+    Returns:
+        HxWx3 RGB image with colorized material classes.
+    """
+    from ..models.material_segmenter import DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
+    
+    # Build BGR lookup table
+    lut_bgr = [None] * 46
+    for dms46_id, local_id in DMS46_TO_LOCAL.items():
+        if local_id > 0 and local_id < len(DMS46_CLASS_COLOURS):
+            color = DMS46_CLASS_COLOURS[local_id]  # (R, G, B) tuple
+            lut_bgr[dms46_id] = (color[2], color[1], color[0])  # Convert RGB to BGR for OpenCV
+    
+    # Create output image
+    h, w = material_mask.shape
+    colorized = np.zeros((h, w, 3), dtype=np.uint8)
+    
+    # Apply colors
+    mask_uint8 = material_mask.astype(np.uint8)
+    for dms46_id in range(46):
+        if lut_bgr[dms46_id] is not None:
+            class_pixels = (mask_uint8 == dms46_id)
+            if class_pixels.any():
+                colorized[class_pixels] = lut_bgr[dms46_id]
+    
+    return colorized
+
+
+def render_material_legend(class_names=None, colors=None, shape=(200, 400), fontsize=0.6) -> np.ndarray:
+    """Generate a material segmentation legend image.
+    
+    Returns:
+        RGB image with a legend showing class names and colors.
+    """
+    from ..models.material_segmenter import DMS46_TO_LOCAL, DMS46_CLASS_COLOURS, DMS46_CLASS_NAMES, DMS46_CLASS_DISPLAY_NAMES
+    
+    if class_names is None:
+        class_names = DMS46_CLASS_DISPLAY_NAMES
+    if colors is None:
+        colors = DMS46_CLASS_COLOURS
+    
+    # Create a blank canvas
+    h, w = shape
+    legend = np.ones((h, w, 3), dtype=np.uint8) * 255  # White background
+    
+    # Display only the relevant classes (1-45, excluding background 0)
+    # Show classes that are actually in the mapping
+    classes_to_show = []
+    for dms46_id in range(1, 46):  # Skip background (0)
+        if dms46_id in DMS46_TO_LOCAL:
+            local_idx = DMS46_TO_LOCAL[dms46_id]
+            if local_idx > 0 and local_idx < len(class_names):
+                name = class_names[local_idx - 1]  # Adjust for 0-indexed display names
+                # Check if this class has a color defined
+                if dms46_id < len(colors) and colors[dms46_id]:
+                    classes_to_show.append((dms46_id, name, colors[dms46_id]))
+    
+    # Draw legend
+    cell_h = (h - 20) // max(len(classes_to_show), 1)
+    y_text = 20
+    
+    for dms46_id, name, color_bgr in classes_to_show[:20]:  # Limit to 20 classes
+        # Draw color swatch
+        x1 = 20
+        y1 = y_text
+        x2 = 20 + 30
+        y2 = y_text + cell_h - 10
+        
+        # Draw color rectangle
+        cv2.rectangle(legend, (x1, y1), (x2, y2), color_bgr, -1)
+        
+        # Draw text
+        text_x = x2 + 10
+        text_y = y_text + (cell_h // 2)
+        
+        # Truncate long names
+        disp_name = name[:20] if len(name) > 20 else name
+        cv2.putText(legend, disp_name, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, fontsize, (0, 0, 0), 1)
+        
+        y_text += cell_h
+    
+    return legend
+
+
 def run_crack_mapping_job(
     job_id: str,
     frames_run_dir: Path,
@@ -101,6 +272,12 @@ def run_crack_mapping_job(
             mask_path = out_dir / f"crack_mask_{frame_id}.png"
             if not cv2.imwrite(str(mask_path), crack_mask.astype(np.uint8) * 255):
                 raise RuntimeError(f"Failed to write crack mask: {mask_path}")
+
+            # Save original frame copy
+            frame_copy_path = out_dir / f"frame_{frame_id}.jpg"
+            if not cv2.imwrite(str(frame_copy_path), image):
+                logger.warning(f"Failed to write original frame copy: {frame_copy_path}")
+
             overlay_path = out_dir / f"crack_overlay_{frame_id}.jpg"
             overlay = render_crack_overlay(image, crack_mask)
             if not cv2.imwrite(str(overlay_path), overlay):
