@@ -52,17 +52,34 @@ export default function AssessmentView() {
     ai_analysis_id: '',
   });
 
-  // Defect summary input
-  const [defectSummary, setDefectSummary] = useState({
-    frames_analyzed: 50,
-    frames_with_cracks: 18,
-    mean_area_ratio: 0.042,
-    mean_width_px: 3.8,
-    longest_crack_px: 124.5,
-  });
-
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+
+  // The AI analysis linked to the currently selected building profile (Section 1).
+  // Section 2 displays this analysis's read-only defect metrics automatically.
+  const selectedProfile = profiles.find((p) => p.id === selectedProfileId) || null;
+  const linkedAnalysisId = selectedProfile?.ai_analysis_id || null;
+  const linkedAnalysis =
+    savedAnalyses.find((a) => a.id === linkedAnalysisId) || null;
+  const readOnlyMetrics = linkedAnalysis?.crack_metrics || {};
+
+  // Derive a human-readable reason why the Run button is disabled.
+  let disabledReason = '';
+  if (!selectedProfileId) {
+    disabledReason = 'Select or create a building profile first.';
+  } else if (!linkedAnalysisId) {
+    disabledReason =
+      'No completed AI inspection analysis is linked to this building profile. Link an inspection analysis before running the seismic assessment.';
+  } else if (!linkedAnalysis) {
+    disabledReason = 'The linked AI analysis was not found. Please relink an analysis.';
+  } else if (
+    !readOnlyMetrics ||
+    typeof readOnlyMetrics.frames_analyzed === 'undefined' ||
+    readOnlyMetrics.frames_analyzed <= 0
+  ) {
+    disabledReason =
+      'The linked AI analysis has no crack-mapping metrics. Re-run crack mapping and save the analysis first.';
+  }
   const [statusMessage, setStatusMessage] = useState('');
 
   useEffect(() => {
@@ -117,21 +134,42 @@ export default function AssessmentView() {
       setError('Select or create a building profile first.');
       return;
     }
+    const analysisId = linkedAnalysisId || undefined;
+    if (!analysisId) {
+      setError(
+        'No completed AI inspection analysis is linked to this building profile. Link an inspection analysis before running the seismic assessment.'
+      );
+      return;
+    }
+    const analysis = savedAnalyses.find((a) => a.id === analysisId);
+    if (!analysis) {
+      setError(
+        'The linked AI analysis was not found. Please relink an analysis.'
+      );
+      return;
+    }
+    const crackMetrics = analysis.crack_metrics || {};
+    const framesAnalyzed = Number(crackMetrics.frames_analyzed || 0);
+    if (!framesAnalyzed || framesAnalyzed <= 0) {
+      setError(
+        'The linked AI analysis has no crack-mapping metrics. Re-run crack mapping and save the analysis first.'
+      );
+      return;
+    }
     setBusy(true);
     setError(null);
     setStatusMessage('Evaluating seismic vulnerability...');
     try {
-      const req = {
+      const created = await api.createAssessment({
         building_profile_id: selectedProfileId,
-        defect_summary: defectSummary,
-      };
-      const created = await api.createAssessment(req);
+        ai_analysis_id: analysisId,
+      });
       const finished = await waitForAssessment(created.assessment_id);
       setSelectedAssessment(finished);
       setAssessments((prev) => [finished, ...prev.filter((a) => a.assessment_id !== finished.assessment_id)]);
       setStatusMessage('Seismic assessment completed successfully.');
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Assessment failed. Please try again.');
     } finally {
       setBusy(false);
     }
@@ -308,79 +346,98 @@ export default function AssessmentView() {
               </form>
             </details>
           </section>
+
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
             <h2 className="text-sm font-semibold text-slate-800">2 · Defect Quantification Input</h2>
             <p className="mt-1 text-xs text-slate-500">
               Visual damage metrics aggregated from UAV crack mapping.
             </p>
-            <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="block text-[11px] text-slate-500">Frames Analyzed</label>
-                <input
-                  type="number"
-                  value={defectSummary.frames_analyzed}
-                  onChange={(e) =>
-                    setDefectSummary({
-                      ...defectSummary,
-                      frames_analyzed: parseInt(e.target.value) || 0,
-                    })
-                  }
-                  className="mt-1 w-full rounded border border-slate-300 p-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-500">Frames With Cracks</label>
-                <input
-                  type="number"
-                  value={defectSummary.frames_with_cracks}
-                  onChange={(e) =>
-                    setDefectSummary({
-                      ...defectSummary,
-                      frames_with_cracks: parseInt(e.target.value) || 0,
-                    })
-                  }
-                  className="mt-1 w-full rounded border border-slate-300 p-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-500">Mean Area Ratio (%)</label>
-                <input
-                  type="number"
-                  step="0.001"
-                  value={defectSummary.mean_area_ratio}
-                  onChange={(e) =>
-                    setDefectSummary({
-                      ...defectSummary,
-                      mean_area_ratio: parseFloat(e.target.value) || 0,
-                    })
-                  }
-                  className="mt-1 w-full rounded border border-slate-300 p-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-500">Mean Crack Width (px)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={defectSummary.mean_width_px}
-                  onChange={(e) =>
-                    setDefectSummary({
-                      ...defectSummary,
-                      mean_width_px: parseFloat(e.target.value) || 0,
-                    })
-                  }
-                  className="mt-1 w-full rounded border border-slate-300 p-1.5"
-                />
-              </div>
-            </div>
+
+            {/* AI analysis linked to the selected building profile — read-only */}{
+              linkedAnalysisId ? (
+                <>
+                  <div className="mt-2 mb-3 bg-slate-50 rounded-lg p-3">
+                    <div className="text-xs font-medium text-slate-600 mb-1">
+                      Linked AI Inspection Analysis
+                    </div>
+                    <div className="text-xs text-slate-700">
+                      <div className="mb-1">
+                        <strong>Name:</strong> {linkedAnalysis.analysis_name}
+                      </div>
+                      <div className="mb-1">
+                        <strong>Inspection Date:</strong>{' '}
+                        {linkedAnalysis.inspection_date}
+                      </div>
+                      <div className="mb-1">
+                        <strong>Source Video:</strong>{' '}
+                        {linkedAnalysis.source_video_filename}
+                      </div>
+                      <div className="mb-1">
+                        <strong>Frames Processed:</strong>{' '}
+                        {linkedAnalysis.frames_processed}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-3 text-xs bg-slate-50 rounded-lg p-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Frames Analyzed</label>
+                      <div className="mt-1 font-mono text-slate-800">
+                        {readOnlyMetrics.frames_analyzed ?? '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Frames With Cracks</label>
+                      <div className="mt-1 font-mono text-slate-800">
+                        {readOnlyMetrics.frames_with_cracks ?? '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Mean Area Ratio (%)</label>
+                      <div className="mt-1 font-mono text-slate-800">
+                        {readOnlyMetrics.mean_area_ratio != null
+                          ? Number(readOnlyMetrics.mean_area_ratio).toFixed(4)
+                          : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Mean Crack Width (px)</label>
+                      <div className="mt-1 font-mono text-slate-800">
+                        {readOnlyMetrics.mean_width_px != null
+                          ? Number(readOnlyMetrics.mean_width_px).toFixed(3)
+                          : '—'}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="mt-2 text-[10px] text-slate-400">
+                    Metrics are read-only and sourced automatically from the AI inspection analysis linked to this building profile. They cannot be edited here.
+                  </p>
+                </>
+              ) : (
+                <p className="mt-3 text-[10px] text-slate-400">
+                  No AI analysis is linked to this building profile. Link one in the Add New Building Profile form or edit the profile to associate an analysis.
+                </p>
+              )
+            }
 
             <button
               onClick={handleRunAssessment}
-              disabled={busy || !selectedProfileId}
+              disabled={
+                busy ||
+                !selectedProfileId ||
+                !linkedAnalysisId ||
+                !linkedAnalysis ||
+                !readOnlyMetrics.frames_analyzed
+              }
               className="mt-4 w-full rounded-lg bg-sky-600 py-2.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
             >
               {busy ? 'Evaluating...' : 'Run Seismic Vulnerability Engine'}
             </button>
+            {disabledReason && (
+              <p className="mt-2 text-[10px] text-amber-700 font-medium">
+                {disabledReason}
+              </p>
+            )}
           </section>
         </div>
         <div className="space-y-6">
