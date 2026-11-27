@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
@@ -51,6 +52,77 @@ SSIM_COMPARISON_SIZE: tuple[int, int] = (256, 256)
 
 #: PDF width for embedded evidence images.
 VISUAL_MAP_WIDTH_MM: float = 150.0
+
+# ---------------------------------------------------------------------------
+# Evidence candidate selection with temporal / visual deduplication
+# ---------------------------------------------------------------------------
+
+#: Time window (seconds) within which nearby frames may belong to the same
+#: observation group. Configurable per category; 1-3s is the recommended range.
+ELEMENT_TIME_WINDOW_SECONDS: float = 2.0
+CRACK_TIME_WINDOW_SECONDS: float = 2.0
+MATERIAL_TIME_WINDOW_SECONDS: float = 2.0
+
+#: Minimum Intersection-over-Union for two same-class bounding boxes to be
+#: treated as the same physical element observation.
+IOU_OVERLAP_THRESHOLD: float = 0.30
+
+#: SSIM threshold below which original/detection frames are considered
+#: visually distinct (never merged purely on appearance).
+DEDUP_SSIM_THRESHOLD: float = 0.90
+#: pHash Hamming distance threshold (out of 64 bits) supporting visual
+#: near-duplicate detection.
+DEDUP_PHASH_HAMMING_MAX: int = 6
+
+#: Time windows per category keyed by canonical category name.
+TIME_WINDOW_BY_CATEGORY: dict[str, float] = {
+    "crack": CRACK_TIME_WINDOW_SECONDS,
+    "element": ELEMENT_TIME_WINDOW_SECONDS,
+    "material": MATERIAL_TIME_WINDOW_SECONDS,
+}
+
+
+@dataclass
+class Detection:
+    """One detected element instance with bounding box and confidence."""
+
+    label: str
+    x: int
+    y: int
+    width: int
+    height: int
+    confidence: float
+
+    def as_box(self) -> tuple[int, int, int, int]:
+        return (self.x, self.y, self.x + self.width, self.y + self.height)
+
+
+@dataclass
+class EvidenceCandidate:
+    """One candidate evidence frame for a single AI category.
+
+    Selection outcome (retained / excluded + reason) is populated by the
+    deduplication and coverage passes.
+    """
+
+    category: str
+    frame_index: int
+    timestamp_seconds: float
+    frame_filename: str
+    viz_path: Path
+    original_path: Path | None
+    detections: list[Detection] = field(default_factory=list)
+    num_detections: int = 0
+    classes: list[str] = field(default_factory=list)
+    confidences: list[float] = field(default_factory=list)
+    sharpness: float = 0.0
+    valid: bool = True
+
+    # Selection outcome
+    retained: bool = False
+    exclude_reason: str | None = None
+    group_id: int | None = None
+    is_representative: bool = False
 
 
 class ReportGenerationError(Exception):
@@ -542,16 +614,574 @@ def _find_corresponding_original_frame(
     return None
 
 
-def _select_evidence_frames_no_limit(
+def _bbox_iou(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> float:
+    """Intersection-over-Union of two (x1, y1, x2, y2) bounding boxes."""
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter = inter_w * inter_h
+    if inter <= 0:
+        return 0.0
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union = area_a + area_b - inter
+    if union <= 0:
+        return 0.0
+    return inter / union
+
+
+def _laplacian_sharpness(image_path: Path) -> float:
+    """Laplacian variance sharpness of a grayscale image (0 = unreadable)."""
+    image = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    if image is None or image.size == 0:
+        return 0.0
+    return float(cv2.Laplacian(image, cv2.CV_64F).var())
+
+
+def _get_video_fps(
+    source_video_filename: str | None,
+    ai_analysis_id: str | None,
+    db_path: Path | None,
+) -> float | None:
+    """Best-effort video frame rate for timestamp computation.
+
+    Probes the raw source video first (authoritative). Falls back to the
+    extraction-run manifest when the source file is unavailable.
+    """
+    if source_video_filename:
+        video_path = settings.raw_videos_dir / source_video_filename
+        if video_path.is_file():
+            capture = cv2.VideoCapture(str(video_path))
+            try:
+                fps = float(capture.get(cv2.CAP_PROP_FPS))
+                if fps > 0:
+                    return fps
+            finally:
+                capture.release()
+    if ai_analysis_id:
+        try:
+            from ..services.saved_analysis_service import get_saved_analysis
+
+            saved = get_saved_analysis(ai_analysis_id, db_path)
+            if saved is not None:
+                manifest = saved.get("output_manifest") or {}
+                frames_run_path = manifest.get("frames_run_path")
+                if frames_run_path:
+                    run_manifest = Path(frames_run_path) / "manifest.json"
+                    if run_manifest.is_file():
+                        data = json.loads(run_manifest.read_text(encoding="utf-8"))
+                        fps = float(data.get("video_fps") or 0.0)
+                        if fps > 0:
+                            return fps
+        except Exception as exc:  # noqa: BLE001 - best effort
+            logger.warning(
+                "Could not read extraction manifest for analysis %s: %s",
+                ai_analysis_id,
+                exc,
+            )
+    return None
+
+
+def _load_element_detections(category_dir: Path) -> dict[int, dict[str, Any]]:
+    """Load per-frame element detection metadata from ``elements.json``.
+
+    Returns a mapping of frame index -> record with keys:
+    frame_index, num_detections, has_detections, elements (list of dicts with
+    label/x/y/width/height/confidence), visualization_path, frame.
+    """
+    metrics_path = category_dir / "elements.json"
+    if not metrics_path.is_file():
+        return {}
+    try:
+        data = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, TypeError) as exc:
+        logger.warning("Could not read element detections from %s: %s", metrics_path, exc)
+        return {}
+    by_frame: dict[int, dict[str, Any]] = {}
+    for item in data.get("frames", []):
+        frame_idx = item.get("frame_index")
+        if frame_idx is None:
+            frame_idx = _extract_frame_id(str(item.get("frame", "")))
+        if frame_idx is None:
+            continue
+        by_frame[int(frame_idx)] = item
+    return by_frame
+
+
+def _load_crack_metrics(category_dir: Path) -> dict[int, dict[str, Any]]:
+    """Load per-frame crack metrics from ``metrics.json``."""
+    metrics_path = category_dir / "metrics.json"
+    if not metrics_path.is_file():
+        return {}
+    try:
+        data = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, TypeError) as exc:
+        logger.warning("Could not read crack metrics from %s: %s", metrics_path, exc)
+        return {}
+    by_frame: dict[int, dict[str, Any]] = {}
+    for item in data.get("frames", []):
+        frame_idx = _extract_frame_id(str(item.get("frame_filename", "")))
+        if frame_idx is not None:
+            by_frame[frame_idx] = item
+    return by_frame
+
+
+def _observations_match(
+    a: EvidenceCandidate,
+    b: EvidenceCandidate,
+) -> bool:
+    """Decide whether two candidates represent the same structural observation.
+
+    Time proximity alone is never sufficient. A match requires either
+    bounding-box overlap for a shared element class (element category) or
+    strong visual similarity on the detection visualization, and the frames
+    must be near in time.
+    """
+    if a.category == "element":
+        shared_classes = set(a.classes) & set(b.classes)
+        if shared_classes:
+            for da in a.detections:
+                if da.label not in shared_classes:
+                    continue
+                box_a = da.as_box()
+                for db in b.detections:
+                    if db.label != da.label:
+                        continue
+                    if _bbox_iou(box_a, db.as_box()) >= IOU_OVERLAP_THRESHOLD:
+                        return True
+        # Same class set detected but boxes shifted below IoU threshold: only
+        # merge when the views are visually near-identical.
+        if a.classes and a.classes == b.classes:
+            if _originals_are_near_identical(a, b):
+                return True
+        return False
+
+    # Crack and material: no labeled per-instance boxes, so rely on visual
+    # similarity of the detection visualization / original frame.
+    return _originals_are_near_identical(a, b)
+
+
+def _originals_are_near_identical(a: EvidenceCandidate, b: EvidenceCandidate) -> bool:
+    """Strong visual similarity between two original frames (SSIM + pHash)."""
+    if (
+        not a.original_path
+        or not b.original_path
+        or not a.original_path.is_file()
+        or not b.original_path.is_file()
+    ):
+        return False
+    image_a = cv2.imread(str(a.original_path), cv2.IMREAD_COLOR)
+    image_b = cv2.imread(str(b.original_path), cv2.IMREAD_COLOR)
+    if image_a is None or image_b is None:
+        return False
+    if _compute_ssim(image_a, image_b) >= DEDUP_SSIM_THRESHOLD:
+        return True
+    return _hamming_distance(_phash(image_a), _phash(image_b)) <= DEDUP_PHASH_HAMMING_MAX
+
+
+def _is_clipped(detection: Detection, width: int, height: int) -> bool:
+    """True if a bounding box touches or crosses the image edge."""
+    return (
+        detection.x <= 0
+        or detection.y <= 0
+        or detection.x + detection.width >= width
+        or detection.y + detection.height >= height
+    )
+
+
+def _representative_score(candidate: EvidenceCandidate) -> float:
+    """Quality score used to pick the best representative of an observation group.
+
+    Favors sharp, well-exposed frames that show the detected element fully
+    (unclipped) with complete detections. Never a model-confidence threshold.
+    """
+    sharp_score = min(1.0, candidate.sharpness / 400.0)
+    completeness = min(1.0, candidate.num_detections / 5.0)
+    clip_penalty = 0.0
+    if candidate.original_path and candidate.original_path.is_file():
+        image = cv2.imread(str(candidate.original_path), cv2.IMREAD_COLOR)
+        if image is not None:
+            h, w = image.shape[:2]
+            for detection in candidate.detections:
+                if _is_clipped(detection, w, h):
+                    clip_penalty += 0.1
+    visibility = min(1.0, candidate.sharpness / 400.0)
+    return (
+        0.55 * sharp_score
+        + 0.25 * completeness
+        + 0.10 * visibility
+        + 0.10 * (1.0 - min(0.5, clip_penalty))
+    )
+
+
+def _build_candidates(
     output_dir: Path,
     category: str,
+    frames_dir: Path | None,
+    fps: float | None,
+    source_video_filename: str | None,
+    ai_analysis_id: str | None,
+    db_path: Path | None,
+) -> list[EvidenceCandidate]:
+    """Build per-frame evidence candidates for one category with detection metadata.
+
+    Validity is determined from actual inference metadata (element detections,
+    crack pixel counts), never from the mere existence of an overlay file.
+    """
+    if fps is None:
+        fps = 30.0  # fallback only; timestamps remain approximate
+
+    # Per-frame detection metadata (when available).
+    element_detections = _load_element_detections(output_dir)
+    crack_metrics = _load_crack_metrics(output_dir)
+
+    candidates: list[EvidenceCandidate] = []
+
+    # Viz image files for this category.
+    prefix = "material_overlay_" if category == "material" else f"{category}_"
+    for path in sorted(output_dir.iterdir()):
+        if not path.is_file() or not path.name.startswith(prefix):
+            continue
+        if path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+            continue
+        frame_id = _extract_frame_id(path.name)
+        if frame_id is None:
+            continue
+
+        # Determine validity and detection info from inference metadata.
+        num_detections = 0
+        detections: list[Detection] = []
+        classes: list[str] = []
+        confidences: list[float] = []
+        valid = False
+
+        if category == "element":
+            record = element_detections.get(frame_id)
+            if record is not None:
+                stored_count = int(record.get("num_detections", 0) or 0)
+                elements_list = record.get("elements", []) or []
+                num_detections = stored_count if stored_count > 0 else len(elements_list)
+                valid = bool(record.get("has_detections", num_detections > 0))
+                for el in elements_list:
+                    detections.append(
+                        Detection(
+                            label=str(el.get("label", "unknown")),
+                            x=int(el.get("x", 0)),
+                            y=int(el.get("y", 0)),
+                            width=int(el.get("width", 0)),
+                            height=int(el.get("height", 0)),
+                            confidence=float(el.get("confidence", 0.0) or 0.0),
+                        )
+                    )
+                    classes.append(str(el.get("label", "unknown")))
+                    confidences.append(float(el.get("confidence", 0.0) or 0.0))
+            viz_rel = (
+                record.get("visualization_path") if record else None
+            ) or path.name
+        elif category == "crack":
+            record = crack_metrics.get(frame_id)
+            if record is not None:
+                pixel_count = float(record.get("crack_pixel_count", 0) or 0)
+                valid = pixel_count > 0
+                num_detections = 1 if valid else 0
+            else:
+                # No per-frame crack metrics available (e.g. legacy crack-only
+                # job without metrics.json): treat the overlay as valid evidence
+                # and let near-duplicate dedup remove repetition. This matches
+                # the original visual-score fallback behavior.
+                valid = True
+                num_detections = 1
+        else:  # material
+            # Material segmentation always yields a per-frame overlay; treat as
+            # valid evidence and let visual/temporal dedup remove repetition.
+            valid = True
+            num_detections = 1
+
+        # Original frame reference (for sharpness + visual comparison).
+        original_path = None
+        if frames_dir is not None:
+            original_path = frames_dir / f"frame_{frame_id:06d}.jpg"
+            if not original_path.exists():
+                for ext in (".jpg", ".jpeg", ".png"):
+                    trial = frames_dir / f"frame_{frame_id}{ext}"
+                    if trial.exists():
+                        original_path = trial
+                        break
+                else:
+                    original_path = None
+
+        timestamp = frame_id / fps if fps else float(frame_id)
+
+        sharpness = 0.0
+        if original_path is not None and original_path.is_file():
+            sharpness = _laplacian_sharpness(original_path)
+
+        candidates.append(
+            EvidenceCandidate(
+                category=category,
+                frame_index=frame_id,
+                timestamp_seconds=timestamp,
+                frame_filename=path.name,
+                viz_path=path,
+                original_path=original_path,
+                detections=detections,
+                num_detections=num_detections,
+                classes=classes,
+                confidences=confidences,
+                sharpness=sharpness,
+                valid=valid,
+            )
+        )
+
+    return candidates
+
+
+def _select_category_evidence(
+    candidates: list[EvidenceCandidate],
+    category: str,
+    fps: float,
+) -> list[EvidenceCandidate]:
+    """Filter invalid frames, deduplicate observations, pick representatives.
+
+    Returns candidates with ``retained``/``exclude_reason`` populated.
+    """
+    time_window = TIME_WINDOW_BY_CATEGORY.get(category, 2.0)
+
+    # --- 1. Validity: keep only frames with actual AI detections -------------
+    valid = [c for c in candidates if getattr(c, "valid", True)]
+    excluded_invalid = [c for c in candidates if not getattr(c, "valid", True)]
+    for c in excluded_invalid:
+        c.retained = False
+        c.exclude_reason = "no_valid_detection"
+
+    if not valid:
+        return candidates
+
+    valid.sort(key=lambda c: (c.frame_index, c.frame_filename))
+
+    # --- 2. Temporal + visual + bounding-box grouping -----------------------
+    groups: list[dict[str, Any]] = []
+    for cand in valid:
+        placed = False
+        for g in reversed(groups):
+            if cand.timestamp_seconds - g["last_ts"] > time_window:
+                continue
+            if _observations_match(cand, g["rep"]):
+                g["members"].append(cand)
+                g["last_ts"] = cand.timestamp_seconds
+                cand.group_id = g["id"]
+                placed = True
+                break
+        if not placed:
+            gid = len(groups)
+            groups.append(
+                {
+                    "id": gid,
+                    "members": [cand],
+                    "rep": cand,
+                    "first_ts": cand.timestamp_seconds,
+                    "last_ts": cand.timestamp_seconds,
+                }
+            )
+            cand.group_id = gid
+
+    # --- 3. Best representative per group ------------------------------------
+    for g in groups:
+        members = g["members"]
+        best = max(members, key=_representative_score)
+        for m in members:
+            if m is best:
+                m.retained = True
+                m.is_representative = True
+                m.exclude_reason = None
+            else:
+                m.retained = False
+                m.exclude_reason = (
+                    f"near_duplicate of frame {best.frame_index} "
+                    f"(same {category} observation group)"
+                )
+
+    return candidates
+
+
+def select_evidence_candidates(
+    output_dir: Path,
+    category: str,
+    *,
+    frames_dir: Path | None = None,
+    fps: float | None = None,
+    source_video_filename: str | None = None,
+    ai_analysis_id: str | None = None,
+    db_path: Path | None = None,
+    assessment: Any | None = None,
+) -> list[EvidenceCandidate]:
+    """Select evidence candidates for a category with full dedup metadata.
+
+    Invalid (no-detection) frames are marked excluded but retained in the
+    returned list so callers can report them (e.g. contact sheet).
+    """
+    del assessment  # Retained for compatibility with existing callers.
+    candidates = _build_candidates(
+        output_dir,
+        category,
+        frames_dir,
+        fps,
+        source_video_filename,
+        ai_analysis_id,
+        db_path,
+    )
+    if not candidates:
+        return []
+    fps_value = fps if fps else 30.0
+    return _select_category_evidence(candidates, category, fps_value)
+
+
+def _cell_text_lines(candidate: EvidenceCandidate) -> list[str]:
+    """Caption lines for one contact-sheet cell."""
+    status = "RETAINED" if candidate.retained else "EXCLUDED"
+    reason = candidate.exclude_reason or "-"
+    lines = [
+        f"frame {candidate.frame_index} (t={candidate.timestamp_seconds:.1f}s)",
+        f"classes: {', '.join(candidate.classes) if candidate.classes else '-'}",
+        f"confs:  " + ", ".join(f"{c:.2f}" for c in candidate.confidences) if candidate.confidences else "confs: -",
+        f"{status}: {reason}",
+    ]
+    return lines
+
+
+def generate_element_contact_sheet(
+    candidates: list[EvidenceCandidate],
+    output_path: Path,
+    cell_width: int = 260,
+    cols: int = 4,
+) -> Path:
+    """Build a contact sheet for structural element evidence.
+
+    Each cell shows the original frame beside its element overlay, with a
+    caption identifying the frame index, timestamp, detected classes,
+    confidences, and whether the frame was retained or excluded (with reason).
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(candidates, key=lambda c: (c.frame_index, c.frame_filename))
+    if not ordered:
+        blank = np.zeros((400, 800, 3), dtype=np.uint8)
+        cv2.putText(
+            blank,
+            "No structural element evidence candidates.",
+            (40, 200),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (255, 255, 255),
+            2,
+        )
+        cv2.imwrite(str(output_path), blank)
+        return output_path
+
+    img_scale = 0.30
+    pad = 10
+    header_h = 30
+    line_h = 18
+    rows_needed = (len(ordered) + cols - 1) // cols
+
+    cell_img_w = int(cell_width * img_scale)
+    cell_w = cell_width
+    cell_h = header_h + cell_img_w + pad + line_h * 4 + pad
+
+    sheet_w = cols * cell_w + (cols + 1) * pad
+    sheet_h = rows_needed * cell_h + (rows_needed + 1) * pad
+    sheet = np.ones((sheet_h, sheet_w, 3), dtype=np.uint8) * 245
+
+    for idx, cand in enumerate(ordered):
+        row = idx // cols
+        col = idx % cols
+        x0 = pad + col * (cell_w + pad)
+        y0 = pad + row * (cell_h + pad)
+
+        # Cell border color: green for retained, red for excluded.
+        border = (40, 180, 40) if cand.retained else (40, 40, 200)
+        cv2.rectangle(sheet, (x0, y0), (x0 + cell_w, y0 + cell_h), border, 2)
+
+        # Original frame
+        orig_img = None
+        if cand.original_path is not None and cand.original_path.is_file():
+            orig_img = cv2.imread(str(cand.original_path), cv2.IMREAD_COLOR)
+        if orig_img is None:
+            orig_img = np.zeros((cell_img_w, cell_img_w, 3), dtype=np.uint8)
+        orig_img = cv2.resize(orig_img, (cell_img_w, cell_img_w))
+
+        # Overlay
+        over_img = np.zeros((cell_img_w, cell_img_w, 3), dtype=np.uint8)
+        if cand.viz_path.is_file():
+            over_img = cv2.imread(str(cand.viz_path), cv2.IMREAD_COLOR)
+            if over_img is None:
+                over_img = np.zeros((cell_img_w, cell_img_w, 3), dtype=np.uint8)
+            else:
+                over_img = cv2.resize(over_img, (cell_img_w, cell_img_w))
+
+        # Pair side by side
+        pair = cv2.hconcat([orig_img, over_img])
+        pair_h = pair.shape[0]
+        pair_w = pair.shape[1]
+        px = x0 + (cell_w - pair_w) // 2
+        py = y0 + header_h
+        sheet[py : py + pair_h, px : px + pair_w] = pair
+
+        # Labels above pair
+        cv2.putText(
+            sheet,
+            "ORIGINAL",
+            (px, y0 + header_h - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (60, 60, 60),
+            1,
+        )
+        cv2.putText(
+            sheet,
+            "ELEMENT OVERLAY",
+            (px + cell_img_w + 6, y0 + header_h - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (60, 60, 60),
+            1,
+        )
+
+        # Caption text block
+        ty = py + pair_h + pad
+        for line in _cell_text_lines(cand):
+            color = (0, 100, 0) if cand.retained else (120, 0, 0)
+            cv2.putText(
+                sheet,
+                line,
+                (x0 + pad, ty),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+            ty += line_h
+
+    cv2.imwrite(str(output_path), sheet)
+    return output_path
+
+
+def _select_evidence_frames_from_outputs(
+    output_dir: Path,
+    category: str,
+    max_frames: int | None = None,
     assessment: Any | None = None,
 ) -> list[str]:
-    """Return all eligible evidence frames in chronological frame order.
+    """Select every eligible evidence frame, without a maximum frame limit.
 
-    Near-duplicate frames are removed using perceptual similarity (SSIM + pHash).
-    Frames with meaningfully different AI predictions are retained even if
-    original frames look similar.
+    ``max_frames`` is accepted only for backward compatibility with callers
+    from older versions. Its value is intentionally ignored: evidence is never
+    truncated by a fixed per-category limit.
     """
     scores = _select_evidence_frame_scores(
         output_dir, category, assessment=assessment
@@ -700,27 +1330,6 @@ def _select_evidence_frames_no_limit(
     return chosen
 
 
-def _select_evidence_frames_from_outputs(
-    output_dir: Path,
-    category: str,
-    max_frames: int | None = None,
-    assessment: Any | None = None,
-) -> list[str]:
-    """Select every eligible evidence frame, without a maximum frame limit.
-
-    ``max_frames`` is accepted only for backward compatibility with callers
-    from older versions. Its value is intentionally ignored: evidence is never
-    truncated by a fixed per-category limit.
-    """
-    if max_frames not in (None, 0):
-        logger.warning(
-            "Ignoring legacy max_frames=%s for %s evidence; unlimited selection is active",
-            max_frames,
-            category,
-        )
-    return _select_evidence_frames_no_limit(
-        output_dir, category, assessment=assessment
-    )
 
 
 def _resolve_saved_category_dir(
@@ -775,17 +1384,27 @@ def _collect_visual_maps(
     assessment: AssessmentResponse,
     db_path: Path | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Locate saved visual evidence for crack, element, and material outputs."""
+    """Locate saved visual evidence for crack, element, and material outputs.
+
+    Evidence is selected per category using real inference metadata:
+    frames without valid detections are excluded, near-duplicate observations
+    are grouped (temporal + visual + bounding-box overlap) and represented by
+    their sharpest frame, with no arbitrary per-category image cap.
+    """
     pipeline: dict[str, Any] = {
         "crack_job_id": assessment.params.get("crack_job_id"),
         "element_job_id": assessment.params.get("element_job_id"),
         "crack_output_dir": None,
         "element_output_dir": None,
         "material_output_dir": None,
+        "evidence": {},
     }
 
     visual_maps: list[str] = []
     ai_analysis_id = assessment.params.get("ai_analysis_id")
+
+    source_video_filename: str | None = None
+    fps: float | None = None
 
     if ai_analysis_id:
         from ..services.saved_analysis_service import (
@@ -795,6 +1414,7 @@ def _collect_visual_maps(
 
         saved = get_saved_analysis(ai_analysis_id, db_path)
         if saved is not None:
+            source_video_filename = saved.get("source_video_filename")
             outputs = get_analysis_outputs(ai_analysis_id, db_path)
             output_map: dict[str, list[dict[str, Any]]] = {}
             for output in outputs:
@@ -808,7 +1428,10 @@ def _collect_visual_maps(
                     }
                 )
 
+            fps = _get_video_fps(source_video_filename, ai_analysis_id, db_path)
+
             analysis_root = settings.saved_ai_analyses_dir / str(ai_analysis_id)
+            frames_dir = analysis_root / "frames"
             category_specs = (
                 ("crack", ("crack",), ("crack",)),
                 ("element", ("element", "elements"), ("element", "elements")),
@@ -835,13 +1458,67 @@ def _collect_visual_maps(
                     )
                     continue
 
-                selected = _select_evidence_frames_from_outputs(
+                candidates = select_evidence_candidates(
                     category_dir,
                     category,
+                    frames_dir=frames_dir if frames_dir.is_dir() else None,
+                    fps=fps,
+                    source_video_filename=source_video_filename,
+                    ai_analysis_id=ai_analysis_id,
+                    db_path=db_path,
                     assessment=assessment,
                 )
-                visual_maps.extend(selected)
+                retained = [c for c in candidates if c.retained]
+                retained.sort(key=lambda c: (c.frame_index, c.frame_filename))
+
+                evidence_entries = []
+                for c in candidates:
+                    evidence_entries.append(
+                        {
+                            "frame_index": c.frame_index,
+                            "timestamp_seconds": round(c.timestamp_seconds, 3),
+                            "frame_filename": c.frame_filename,
+                            "viz_path": str(c.viz_path),
+                            "category": c.category,
+                            "retained": c.retained,
+                            "exclude_reason": c.exclude_reason,
+                            "is_representative": c.is_representative,
+                            "group_id": c.group_id,
+                            "num_detections": c.num_detections,
+                            "classes": c.classes,
+                            "confidences": [round(float(cf), 4) for cf in c.confidences],
+                            "sharpness": round(c.sharpness, 2),
+                        }
+                    )
+                pipeline["evidence"][category] = evidence_entries
+
+                category_paths = [str(c.viz_path) for c in retained]
+                visual_maps.extend(category_paths)
                 pipeline[f"{category}_output_dir"] = str(category_dir)
+                pipeline[f"{category}_frames_analyzed"] = len(candidates)
+                pipeline[f"{category}_frames_with_detections"] = sum(
+                    1 for c in candidates if c.num_detections > 0
+                )
+                pipeline[f"{category}_frames_excluded_no_detection"] = sum(
+                    1 for c in candidates if not c.retained and c.exclude_reason == "no_valid_detection"
+                )
+                pipeline[f"{category}_frames_excluded_duplicate"] = sum(
+                    1 for c in candidates
+                    if not c.retained and c.exclude_reason and "near_duplicate" in c.exclude_reason
+                )
+                pipeline[f"{category}_frames_retained"] = len(retained)
+
+                # Contact sheet for structural element evidence (verification
+                # artifact showing original, overlay, and retain/exclude reason).
+                if category == "element":
+                    contact_dir = settings.outputs_dir / "visualizations"
+                    contact_dir.mkdir(parents=True, exist_ok=True)
+                    contact_path = contact_dir / "contact_sheet_element.png"
+                    try:
+                        generate_element_contact_sheet(candidates, contact_path)
+                        pipeline["element_contact_sheet"] = str(contact_path)
+                    except Exception as exc:  # noqa: BLE001 - best effort artifact
+                        logger.warning("Could not generate element contact sheet: %s", exc)
 
             logger.info(
                 "Visual evidence for assessment %s resolved from saved analysis %s: "
@@ -861,11 +1538,39 @@ def _collect_visual_maps(
             crack_output = Path(output_dir)
             pipeline["crack_output_dir"] = str(crack_output)
             if crack_output.is_dir():
-                visual_maps = _select_evidence_frames_from_outputs(
+                candidates = select_evidence_candidates(
                     crack_output,
                     "crack",
+                    frames_dir=None,
+                    fps=fps,
+                    source_video_filename=source_video_filename,
+                    ai_analysis_id=ai_analysis_id,
+                    db_path=db_path,
                     assessment=assessment,
                 )
+                retained = [c for c in candidates if c.retained]
+                retained.sort(key=lambda c: (c.frame_index, c.frame_filename))
+                visual_maps = [str(c.viz_path) for c in retained]
+                pipeline["evidence"]["crack"] = [
+                    {
+                        "frame_index": c.frame_index,
+                        "timestamp_seconds": round(c.timestamp_seconds, 3),
+                        "frame_filename": c.frame_filename,
+                        "viz_path": str(c.viz_path),
+                        "category": c.category,
+                        "retained": c.retained,
+                        "exclude_reason": c.exclude_reason,
+                        "is_representative": c.is_representative,
+                        "group_id": c.group_id,
+                        "num_detections": c.num_detections,
+                        "classes": c.classes,
+                        "confidences": [round(float(cf), 4) for cf in c.confidences],
+                        "sharpness": round(c.sharpness, 2),
+                    }
+                    for c in candidates
+                ]
+                pipeline["crack_frames_analyzed"] = len(candidates)
+                pipeline["crack_frames_retained"] = len(retained)
 
     if not visual_maps:
         logger.info(
@@ -906,6 +1611,7 @@ def build_report_summary(
         result=assessment.result,
         visual_maps=visual_maps,
         pipeline=pipeline,
+        evidence_details=pipeline.get("evidence", {}),
     )
 
 
@@ -1062,6 +1768,14 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     maps_embedded = 0
     last_category: str | None = None
 
+    # Index evidence details by (category, frame_index) for enriched captions.
+    evidence_index: dict[str, dict[int, dict[str, Any]]] = {}
+    for category, entries in (summary.evidence_details or {}).items():
+        index: dict[int, dict[str, Any]] = {}
+        for entry in entries or []:
+            index[int(entry.get("frame_index", -1))] = entry
+        evidence_index[category] = index
+
     for map_path in summary.visual_maps:
         image_path = Path(map_path)
         if not image_path.is_file():
@@ -1092,25 +1806,43 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
                 height=scaled_height * mm,
             )
         )
+
         frame_id = _extract_frame_id(image_path.name)
-        source_label = (
-            f"{image_path.name} (frame {frame_id})"
-            if frame_id is not None
-            else image_path.name
-        )
+        entry = evidence_index.get(category, {}).get(frame_id or -1, {}) if frame_id is not None else {}
+        parts = [image_path.name]
+        if frame_id is not None:
+            parts.append(f"frame {frame_id}")
+        ts = entry.get("timestamp_seconds")
+        if ts is not None:
+            parts.append(f"t={ts}s")
+        classes = entry.get("classes") or []
+        confs = entry.get("confidences") or []
+        if classes:
+            class_conf = ", ".join(
+                f"{label} {conf:.2f}" for label, conf in zip(classes, confs)
+            )
+            parts.append(f"[{class_conf}]")
         story.append(
-            Paragraph(escape(f"Evidence image: {source_label}"), styles["Italic"])
+            Paragraph(escape("Evidence image: " + " | ".join(parts)), styles["Italic"])
         )
         story.append(Spacer(1, 6))
         maps_embedded += 1
 
-    # Check each canonical category exactly once. This avoids contradictory
-    # unavailable messages caused by checking singular and plural aliases.
+    # Check each canonical category exactly once. A category with no retained
+    # evidence (e.g. every element frame had no detection) shows a single
+    # unavailable message rather than empty-detection placeholder images.
     for category, label in category_labels.items():
         if category not in categories_found:
+            retained_count = 0
+            entries = (summary.evidence_details or {}).get(category) or []
+            for entry in entries:
+                if entry.get("retained"):
+                    retained_count += 1
+            detail = f" ({retained_count} retained candidate(s) before filtering)" if entries else ""
             story.append(
                 Paragraph(
                     f"{escape(label)} visualization unavailable for this assessment. "
+                    f"No valid {category.lower()} detection evidence was selected.{detail} "
                     "Rerun the analysis to generate visual outputs.",
                     styles["Normal"],
                 )

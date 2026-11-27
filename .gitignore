@@ -29,3 +29,7 @@ assets/installers/*
 .DS_Store
 Thumbs.db
 
+# AI models
+backend/app/models/weights/crack_model.pt
+backend/app/models/weights/element_model.pt
+backend/app/models/weights/material_model.pt

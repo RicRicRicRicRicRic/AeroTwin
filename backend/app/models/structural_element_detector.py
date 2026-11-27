@@ -324,7 +324,14 @@ def run_element_detection_job(
                 logger.warning(f"Failed to write element overlay: {overlay_path}")
             
             detections.append(
-                {"frame": frame_path.name, "elements": [element.model_dump() for element in elements]}
+                {
+                    "frame": frame_path.name,
+                    "frame_index": int(frame_id),
+                    "num_detections": len(elements),
+                    "has_detections": len(elements) > 0,
+                    "elements": [element.model_dump() for element in elements],
+                    "visualization_path": f"element_{frame_id}.jpg",
+                }
             )
             for element in elements:
                 element_counts[element.label] = element_counts.get(element.label, 0) + 1
@@ -401,12 +408,33 @@ def run_element_detection_job(
 def _annotate_element_overlay(
     overlay: np.ndarray, elements: list[DetectedElement]
 ) -> np.ndarray:
-    """Draw class labels and confidence values on an element overlay image.
+    """Draw class labels, confidence values, and bounding-box outlines on an
+    element overlay image.
 
     Modifies *overlay* in place and returns it.
     """
+    # Class -> outline color (BGR), matching the fill palette in
+    # render_element_overlay so the outline identifies the same class.
+    outline_colors: dict[str, tuple[int, int, int]] = {
+        "window": (255, 0, 0),
+        "door": (0, 255, 0),
+        "column": (0, 0, 255),
+        "wall": (255, 255, 0),
+        "beam": (255, 0, 255),
+    }
     for element in elements:
         x, y = element.x, element.y
+        x2, y2 = x + element.width, y + element.height
+        color = outline_colors.get(element.label, (0, 255, 0))
+        # Draw the bounding-box outline (clearly visible, thin line).
+        cv2.rectangle(
+            overlay,
+            (x, y),
+            (x2, y2),
+            color,
+            2,
+            cv2.LINE_AA,
+        )
         label_text = f"{element.label} {element.confidence:.2f}"
         # Draw label background
         (text_w, text_h), _ = cv2.getTextSize(

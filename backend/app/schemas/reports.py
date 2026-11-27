@@ -63,9 +63,13 @@ class ReportSummary(BaseModel):
     result: SeismicAssessmentResult
     visual_maps: list[str] = Field(
         default_factory=list,
-        description="Absolute paths of defect overlay images referenced by the report.",
+        description="Absolute paths of retained defect overlay images referenced by the report.",
     )
     pipeline: dict[str, Any] = Field(
         default_factory=dict,
-        description="Source job ids/output dirs behind this report (provenance).",
+        description="Source job ids/output dirs and evidence-selection details behind this report (provenance).",
+    )
+    evidence_details: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Per-category evidence selection details (frame index, timestamp, classes, confidences, retained/excluded + reason).",
     )

@@ -66,14 +66,26 @@ def render_crack_overlay(frame_bgr: np.ndarray, crack_mask: np.ndarray) -> np.nd
     return np.clip(overlay, 0, 255).astype(np.uint8)
 
 
-def render_element_overlay(frame_bgr: np.ndarray, element_mask: np.ndarray) -> np.ndarray:
-    """Render a colorized overlay of structural element detection mask.
-    
+def render_element_overlay(frame_bgr: np.ndarray, element_mask: np.ndarray, alpha: float = 0.28) -> np.ndarray:
+    """Render a translucent colorized overlay of structural element detection mask.
+
     The element_mask contains local class indices (1=window, 2=door, 3=column, 4=wall, 5=beam).
     Each class gets a distinct color. Background (0) is left original.
-    
+
+    The color overlay is blended onto the original frame *only* within detected
+    element regions (never the whole image) using ``cv2.addWeighted`` semantics so
+    the original building remains clearly visible behind every colored detection:
+
+        result = original * 0.72 + color * 0.28   (per detected pixel)
+
+    Args:
+        frame_bgr: Original BGR frame.
+        element_mask: ``(H, W)`` int array with local class indices (0-5).
+        alpha: Detection color overlay weight (0 = original only, 1 = mask only).
+
     Returns:
-        BGR overlay image with colorized element masks blended over the frame.
+        BGR overlay image with translucent colorized element masks blended over
+        the frame, restricted to detected regions.
     """
     # Color palette for element classes (BGR format, as used by OpenCV)
     # Index 0 is background - we'll leave it original
@@ -86,22 +98,30 @@ def render_element_overlay(frame_bgr: np.ndarray, element_mask: np.ndarray) -> n
         (255, 255, 0),          # 4: wall - yellow
         (255, 0, 255),          # 5: beam - magenta
     ]
-    
+
     # Ensure mask is uint8
     mask = np.asarray(element_mask, dtype=np.uint8)
-    
-    # Initialize output as a copy of the frame
-    overlay = frame_bgr.copy()
-    
-    # Apply colors for each class (except background=0)
+    h, w = mask.shape
+
+    # Build the full-colorized frame where every detected pixel carries its class
+    # color and background keeps the original pixels.
+    colored = frame_bgr.copy()
+    foreground = np.zeros((h, w), dtype=bool)
     for local_idx, color in enumerate(element_colors_bgr[1:], start=1):
-        # Create a boolean mask for this class
         class_mask = (mask == local_idx)
         if class_mask.any():
-            # Apply color to the overlay where this class exists
-            overlay[class_mask] = color
-    
-    return overlay
+            colored[class_mask] = color
+            foreground |= class_mask
+
+    # Blend only the detected foreground regions; leave the rest of the building
+    # untouched so the original facade remains visible.
+    result = frame_bgr.copy().astype(np.float32)
+    colored_f = colored.astype(np.float32)
+    result[foreground] = (
+        (1.0 - alpha) * result[foreground]
+        + alpha * colored_f[foreground]
+    )
+    return np.clip(result, 0, 255).astype(np.uint8)
 
 
 def render_material_overlay(frame_bgr: np.ndarray, material_mask: np.ndarray, alpha: float = 0.35) -> np.ndarray:
