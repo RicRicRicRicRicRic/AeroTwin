@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 
 from ..core.config import settings
 from ..core.database import get_connection, get_job_record
@@ -35,6 +36,18 @@ from ..schemas.reports import (
 from .seismic_calculator import get_assessment, get_building_profile
 
 logger = logging.getLogger("aerotwin.reports")
+
+# ---------------------------------------------------------------------------
+# Near-duplicate filtering configuration
+# ---------------------------------------------------------------------------
+# Perceptual hash size (64 bits = 8x8)
+PHASH_SIZE: int = 8
+# SSIM threshold for near-duplicate detection (0.0-1.0)
+SSIM_THRESHOLD: float = 0.985
+# Perceptual hash Hamming distance threshold (out of 64 bits)
+PHASH_HAMMING_THRESHOLD: int = 4
+# Downscale size for SSIM comparison (faster computation)
+SSIM_COMPARISON_SIZE: tuple[int, int] = (256, 256)
 
 #: PDF width for embedded evidence images.
 VISUAL_MAP_WIDTH_MM: float = 150.0
@@ -220,11 +233,19 @@ def _visual_evidence_score(image_path: Path) -> float:
     if gray.size == 0:
         return 0.0
 
-    # A visual result should contain some contrast. Do not require a minimum
-    # detection area or confidence here: those decisions belong to inference.
-    if int(gray.max()) == int(gray.min()):
-        return 0.0
-    return float(gray.std())
+    # Only reject truly blank images (all zeros or all 255) or unreadable.
+    # Do not require contrast - a uniform-color image is still valid evidence.
+    min_val = int(gray.min())
+    max_val = int(gray.max())
+    if min_val == 0 and max_val == 0:
+        return 0.0  # All black - likely blank/unreadable
+    if min_val == 255 and max_val == 255:
+        return 0.0  # All white - likely blank/unreadable
+
+    # Use standard deviation as a basic readability score.
+    # For uniform images, return a small positive score to indicate validity.
+    std_val = float(gray.std())
+    return std_val if std_val > 0 else 0.1
 
 
 def _select_evidence_frame_scores(
@@ -269,7 +290,11 @@ def _select_evidence_frame_scores(
                 continue
             metrics = metrics_by_frame.get(frame_id)
             if metrics is None:
-                logger.debug("No per-frame crack metrics for %s", path.name)
+                logger.debug("No per-frame crack metrics for %s; using visual score fallback", path.name)
+                # Fallback: use visual evidence score if metrics are unavailable
+                score = _visual_evidence_score(path)
+                if score > 0:
+                    selected.append((score, str(path)))
                 continue
 
             try:
@@ -308,7 +333,7 @@ def _select_evidence_frame_scores(
     elif category in {"element", "material"}:
         # Only the final saved visual results are report evidence. Raw masks
         # (including mask_*.png) are deliberately excluded.
-        prefix = f"{category}_"
+        prefix = "material_overlay_" if category == "material" else f"{category}_"
         for path in output_dir.iterdir():
             if not path.is_file() or not path.name.startswith(prefix):
                 continue
@@ -321,6 +346,202 @@ def _select_evidence_frame_scores(
     return selected
 
 
+def _phash(image: np.ndarray, hash_size: int = PHASH_SIZE) -> np.ndarray:
+    """Compute perceptual hash (pHash) of an image.
+
+    Args:
+        image: BGR or grayscale image.
+        hash_size: Size of the hash (default 8 for 64-bit hash).
+
+    Returns:
+        Binary hash as uint8 array of shape (hash_size * hash_size,).
+    """
+    if len(image.shape) == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image
+
+    # Resize to hash_size x hash_size
+    resized = cv2.resize(gray, (hash_size, hash_size), interpolation=cv2.INTER_AREA)
+
+    # DCT
+    dct = cv2.dct(np.float32(resized))
+
+    # Take low-frequency components (top-left hash_size x hash_size)
+    dct_low = dct[:hash_size, :hash_size]
+
+    # Compute median and threshold
+    median = np.median(dct_low)
+    hash_bits = (dct_low > median).astype(np.uint8).flatten()
+
+    return hash_bits
+
+
+def _dhash(image: np.ndarray, hash_size: int = PHASH_SIZE) -> np.ndarray:
+    """Compute difference hash (dHash) of an image.
+
+    Args:
+        image: BGR or grayscale image.
+        hash_size: Size of the hash (default 8 for 64-bit hash).
+
+    Returns:
+        Binary hash as uint8 array of shape (hash_size * hash_size,).
+    """
+    if len(image.shape) == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image
+
+    # Resize to (hash_size + 1) x hash_size
+    resized = cv2.resize(gray, (hash_size + 1, hash_size), interpolation=cv2.INTER_AREA)
+
+    # Compute horizontal gradient
+    diff = resized[:, 1:] > resized[:, :-1]
+    hash_bits = diff.astype(np.uint8).flatten()
+
+    return hash_bits
+
+
+def _hamming_distance(hash1: np.ndarray, hash2: np.ndarray) -> int:
+    """Compute Hamming distance between two binary hashes."""
+    return int(np.count_nonzero(hash1 != hash2))
+
+
+def _compute_ssim(image1: np.ndarray, image2: np.ndarray) -> float:
+    """Compute Structural Similarity Index (SSIM) between two images.
+
+    Args:
+        image1: First BGR or grayscale image.
+        image2: Second BGR or grayscale image.
+
+    Returns:
+        SSIM value in range [0, 1], where 1 = identical.
+    """
+    if len(image1.shape) == 3:
+        gray1 = cv2.cvtColor(image1, cv2.COLOR_BGR2GRAY)
+    else:
+        gray1 = image1
+
+    if len(image2.shape) == 3:
+        gray2 = cv2.cvtColor(image2, cv2.COLOR_BGR2GRAY)
+    else:
+        gray2 = image2
+
+    # Resize to standard comparison size
+    gray1 = cv2.resize(gray1, SSIM_COMPARISON_SIZE, interpolation=cv2.INTER_AREA)
+    gray2 = cv2.resize(gray2, SSIM_COMPARISON_SIZE, interpolation=cv2.INTER_AREA)
+
+    # Convert to float
+    gray1 = gray1.astype(np.float32)
+    gray2 = gray2.astype(np.float32)
+
+    # Constants for SSIM
+    C1 = (0.01 * 255) ** 2
+    C2 = (0.03 * 255) ** 2
+
+    # Means
+    mu1 = cv2.GaussianBlur(gray1, (11, 11), 1.5)
+    mu2 = cv2.GaussianBlur(gray2, (11, 11), 1.5)
+
+    mu1_sq = mu1 * mu1
+    mu2_sq = mu2 * mu2
+    mu1_mu2 = mu1 * mu2
+
+    # Variances and covariance
+    sigma1_sq = cv2.GaussianBlur(gray1 * gray1, (11, 11), 1.5) - mu1_sq
+    sigma2_sq = cv2.GaussianBlur(gray2 * gray2, (11, 11), 1.5) - mu2_sq
+    sigma12 = cv2.GaussianBlur(gray1 * gray2, (11, 11), 1.5) - mu1_mu2
+
+    # SSIM formula
+    numerator = (2 * mu1_mu2 + C1) * (2 * sigma12 + C2)
+    denominator = (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
+
+    ssim_map = numerator / denominator
+    return float(np.mean(ssim_map))
+
+
+def _are_near_duplicates(
+    image1: np.ndarray,
+    image2: np.ndarray,
+    *,
+    ssim_threshold: float = SSIM_THRESHOLD,
+    phash_threshold: int = PHASH_HAMMING_THRESHOLD,
+) -> tuple[bool, dict[str, Any]]:
+    """Check if two images are near-duplicates using SSIM and pHash.
+
+    Args:
+        image1: First image.
+        image2: Second image.
+        ssim_threshold: SSIM threshold for near-duplicate (default 0.985).
+        phash_threshold: pHash Hamming distance threshold (default 4).
+
+    Returns:
+        Tuple of (is_near_duplicate, metrics_dict).
+    """
+    # Compute SSIM
+    ssim = _compute_ssim(image1, image2)
+
+    # Compute perceptual hashes
+    phash1 = _phash(image1)
+    phash2 = _phash(image2)
+    phash_dist = _hamming_distance(phash1, phash2)
+
+    # Also compute dHash for additional robustness
+    dhash1 = _dhash(image1)
+    dhash2 = _dhash(image2)
+    dhash_dist = _hamming_distance(dhash1, dhash2)
+
+    is_duplicate = (ssim >= ssim_threshold) and (phash_dist <= phash_threshold)
+
+    metrics = {
+        "ssim": ssim,
+        "phash_distance": phash_dist,
+        "dhash_distance": dhash_dist,
+        "ssim_threshold": ssim_threshold,
+        "phash_threshold": phash_threshold,
+    }
+
+    return is_duplicate, metrics
+
+
+def _load_image_cached(image_path: Path, cache: dict[str, np.ndarray]) -> np.ndarray | None:
+    """Load image from path with caching."""
+    path_str = str(image_path.resolve())
+    if path_str not in cache:
+        image = cv2.imread(path_str, cv2.IMREAD_COLOR)
+        if image is not None:
+            cache[path_str] = image
+        else:
+            return None
+    return cache[path_str]
+
+
+def _find_corresponding_original_frame(
+    evidence_path: Path,
+    original_frames_dir: Path,
+) -> Path | None:
+    """Find the original frame corresponding to an evidence image.
+
+    Evidence images are named like: crack_overlay_000042.jpg, element_000042.jpg, material_overlay_000042.jpg
+    Original frames are named like: frame_000042.jpg
+    """
+    frame_id = _extract_frame_id(evidence_path.name)
+    if frame_id is None:
+        return None
+
+    original_path = original_frames_dir / f"frame_{frame_id:06d}.jpg"
+    if original_path.exists():
+        return original_path
+
+    # Try with different padding
+    for ext in (".jpg", ".jpeg", ".png"):
+        original_path = original_frames_dir / f"frame_{frame_id}{ext}"
+        if original_path.exists():
+            return original_path
+
+    return None
+
+
 def _select_evidence_frames_no_limit(
     output_dir: Path,
     category: str,
@@ -328,8 +549,9 @@ def _select_evidence_frames_no_limit(
 ) -> list[str]:
     """Return all eligible evidence frames in chronological frame order.
 
-    Exact duplicate files are removed. Merely similar views of the same facade
-    are retained, because they may contain different AI predictions.
+    Near-duplicate frames are removed using perceptual similarity (SSIM + pHash).
+    Frames with meaningfully different AI predictions are retained even if
+    original frames look similar.
     """
     scores = _select_evidence_frame_scores(
         output_dir, category, assessment=assessment
@@ -352,6 +574,28 @@ def _select_evidence_frames_no_limit(
     seen_hashes: set[str] = set()
     seen_paths: set[str] = set()
 
+    # For near-duplicate detection, we need to compare both original frames
+    # and AI visualization layers.
+    # Find the original frames directory.
+    # output_dir is like: .../visual_results/crack/
+    # Original frames are at: .../frames/
+    analysis_root = output_dir
+    while analysis_root.name not in ("visual_results", "crack", "element", "material") and analysis_root.parent != analysis_root:
+        analysis_root = analysis_root.parent
+    if analysis_root.name == "visual_results":
+        original_frames_dir = analysis_root.parent / "frames"
+    else:
+        # Fallback: try sibling frames directory
+        original_frames_dir = output_dir.parent.parent / "frames"
+
+    # Cache for loaded images
+    image_cache: dict[str, np.ndarray] = {}
+
+    # Statistics for logging
+    total_eligible = len(scores)
+    near_duplicates_excluded = 0
+    excluded_details: list[dict[str, Any]] = []
+
     for _score, path_string in scores:
         path = Path(path_string)
         normalized_path = str(path.resolve())
@@ -364,12 +608,94 @@ def _select_evidence_frames_no_limit(
                 "Exact duplicate evidence excluded: %s (identical file content)",
                 path.name,
             )
+            near_duplicates_excluded += 1
+            excluded_details.append({
+                "filename": path.name,
+                "reason": "exact_duplicate",
+                "file_hash": file_hash[:16] + "...",
+            })
+            continue
+
+        # Load the AI visualization image
+        ai_image = _load_image_cached(path, image_cache)
+        if ai_image is None:
+            logger.warning("Could not load evidence image: %s", path)
+            continue
+
+        # Find corresponding original frame
+        original_frame_path = _find_corresponding_original_frame(path, original_frames_dir)
+        original_image = None
+        if original_frame_path and original_frame_path.exists():
+            original_image = _load_image_cached(original_frame_path, image_cache)
+
+        # Check against already chosen frames for near-duplicates
+        is_near_duplicate = False
+        duplicate_of = None
+        duplicate_metrics = None
+
+        for chosen_path_str in chosen:
+            chosen_path = Path(chosen_path_str)
+
+            # Load chosen AI visualization
+            chosen_ai_image = _load_image_cached(chosen_path, image_cache)
+            if chosen_ai_image is None:
+                continue
+
+            # Compare AI visualizations first (most important - different detections)
+            ai_duplicate, ai_metrics = _are_near_duplicates(ai_image, chosen_ai_image)
+            if ai_duplicate:
+                is_near_duplicate = True
+                duplicate_of = chosen_path.name
+                duplicate_metrics = {"ai_visualization": ai_metrics}
+                break
+
+            # If AI visualizations differ, check original frames
+            # Only if both have original frames available
+            if original_image is not None:
+                chosen_original_path = _find_corresponding_original_frame(chosen_path, original_frames_dir)
+                if chosen_original_path and chosen_original_path.exists():
+                    chosen_original_image = _load_image_cached(chosen_original_path, image_cache)
+                    if chosen_original_image is not None:
+                        orig_duplicate, orig_metrics = _are_near_duplicates(original_image, chosen_original_image)
+                        if orig_duplicate:
+                            # Original frames are near-duplicate, but AI visualizations differ
+                            # This means the AI detected something different - KEEP this frame
+                            is_near_duplicate = False
+                            break
+
+        if is_near_duplicate:
+            logger.info(
+                "Near-duplicate evidence excluded: %s (similar to %s, SSIM=%.4f, pHash_dist=%d)",
+                path.name,
+                duplicate_of,
+                duplicate_metrics["ai_visualization"]["ssim"] if duplicate_metrics else 0,
+                duplicate_metrics["ai_visualization"]["phash_distance"] if duplicate_metrics else 0,
+            )
+            near_duplicates_excluded += 1
+            excluded_details.append({
+                "filename": path.name,
+                "reason": "near_duplicate",
+                "duplicate_of": duplicate_of,
+                "metrics": duplicate_metrics,
+            })
             continue
 
         chosen.append(str(path))
         seen_paths.add(normalized_path)
         if file_hash is not None:
             seen_hashes.add(file_hash)
+
+    # Log statistics
+    retained = len(chosen)
+    logger.info(
+        "Evidence selection for %s: %d eligible, %d near-duplicates excluded, %d retained",
+        category,
+        total_eligible,
+        near_duplicates_excluded,
+        retained,
+    )
+    if excluded_details:
+        logger.debug("Excluded frames for %s: %s", category, excluded_details)
 
     return chosen
 
@@ -624,7 +950,7 @@ def _canonical_evidence_category(image_path: Path) -> str | None:
         return "crack"
     if filename.startswith(("element_", "element-overlay_")):
         return "element"
-    if filename.startswith(("material_", "material-overlay_")):
+    if filename.startswith(("material_overlay_", "material_", "material-overlay_")):
         return "material"
     return None
 

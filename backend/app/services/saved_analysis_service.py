@@ -115,7 +115,7 @@ def _gather_job_outputs(job_id: str, category: str, db_path: Path | None = None)
     visual_prefixes = {
         "crack": ("crack_overlay_", "frame_", "metrics.json", "manifest.json"),
         "element": ("element_", "frame_", "elements.json", "metrics.json", "manifest.json"),
-        "material": ("material_", "frame_", "manifest.json"),
+        "material": ("material_overlay_", "frame_", "manifest.json"),
     }
     prefixes = visual_prefixes.get(category, ())
 
@@ -261,7 +261,7 @@ def save_ai_analysis(
                     frame_entries[frame_idx]["crack_visualization_path"] = dest_rel
                 elif category == _CATEGORY_ELEMENT and stem.startswith("element_"):
                     frame_entries[frame_idx]["element_visualization_path"] = dest_rel
-                elif category == _CATEGORY_MATERIAL and stem.startswith("material_"):
+                elif category == _CATEGORY_MATERIAL and stem.startswith("material_overlay_"):
                     frame_entries[frame_idx]["material_visualization_path"] = dest_rel
 
             except OSError as exc:

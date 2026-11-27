@@ -430,8 +430,8 @@ def run_material_segmentation_job(
                 logger.warning(f"Failed to write original frame copy: {frame_copy_path}")
 
             # Generate and save color overlay visualization (the final visual result)
-            overlay_path = out_dir / f"material_{frame_id}.jpg"
-            overlay = render_material_overlay(image, dms46_mask)
+            overlay_path = out_dir / f"material_overlay_{frame_id}.jpg"
+            overlay = render_material_overlay(image, dms46_mask, alpha=0.48)
             if not cv2.imwrite(str(overlay_path), overlay):
                 logger.warning(f"Failed to write material overlay: {overlay_path}")
 

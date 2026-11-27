@@ -107,27 +107,31 @@ def render_element_overlay(frame_bgr: np.ndarray, element_mask: np.ndarray) -> n
 def render_material_overlay(frame_bgr: np.ndarray, material_mask: np.ndarray, alpha: float = 0.35) -> np.ndarray:
     """Render a colorized overlay of material segmentation mask blended over the original frame.
     
-    The material_mask contains DMS46 class IDs (0-45). Classes are mapped to local indices
-    via DMS46_TO_LOCAL, and each class has a distinct color from DMS46_CLASS_COLOURS.
+    The material_mask contains DMS46 model class indices (0-45). Each model class index
+    maps to a DMS46 taxonomy ID via DMS46_TAXONOMY_IDS, and to a local application class
+    via DMS46_TO_LOCAL. The color palette DMS46_CLASS_COLOURS is indexed by model class index.
     
     Args:
         frame_bgr: Original BGR frame
-        material_mask: HxW int64 array of DMS46 class IDs (0-45)
+        material_mask: HxW int64 array of DMS46 model class indices (0-45)
         alpha: Transparency factor for blending (0=original only, 1=mask only)
     
     Returns:
         BGR overlay image with colorized material segmentation blended over the frame.
     """
-    from ..models.material_segmenter import DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
+    from ..models.material_segmenter import DMS46_TAXONOMY_IDS, DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
     
-    # Build a lookup table: DMS46 class ID -> BGR color
-    lut_bgr = [None] * 46  # One entry per possible DMS46 class ID
+    # Build a lookup table: model class index (0-45) -> BGR color
+    # Only assign colors to classes that map to a non-background local class
+    lut_bgr = [None] * 46  # One entry per model class index (0-45)
     
-    for dms46_id, local_id in DMS46_TO_LOCAL.items():
-        if local_id > 0 and dms46_id < 46 and dms46_id < len(DMS46_CLASS_COLOURS):
-            color = DMS46_CLASS_COLOURS[dms46_id]  # (R, G, B) tuple for this DMS46 class
+    for model_class_idx in range(46):
+        taxonomy_id = DMS46_TAXONOMY_IDS[model_class_idx]
+        local_id = DMS46_TO_LOCAL.get(taxonomy_id, 0)
+        if local_id > 0 and model_class_idx < len(DMS46_CLASS_COLOURS):
+            color = DMS46_CLASS_COLOURS[model_class_idx]  # (R, G, B) tuple for this model class
             # OpenCV uses BGR
-            lut_bgr[dms46_id] = (color[2], color[1], color[0])  # Convert RGB to BGR
+            lut_bgr[model_class_idx] = (color[2], color[1], color[0])  # Convert RGB to BGR
     
     # Initialize overlay as a copy of the frame
     overlay = frame_bgr.copy().astype(np.float32)
@@ -135,12 +139,12 @@ def render_material_overlay(frame_bgr: np.ndarray, material_mask: np.ndarray, al
     # Apply colors per pixel using the LUT
     mask_uint8 = material_mask.astype(np.uint8)
     
-    for dms46_id in range(46):
-        if lut_bgr[dms46_id] is not None:
-            class_pixels = (mask_uint8 == dms46_id)
+    for model_class_idx in range(46):
+        if lut_bgr[model_class_idx] is not None:
+            class_pixels = (mask_uint8 == model_class_idx)
             if class_pixels.any():
                 overlay[class_pixels] = (
-                    (1.0 - alpha) * overlay[class_pixels] + alpha * np.asarray(lut_bgr[dms46_id], dtype=np.float32)
+                    (1.0 - alpha) * overlay[class_pixels] + alpha * np.asarray(lut_bgr[model_class_idx], dtype=np.float32)
                 )
     
     # Convert back to uint8
@@ -151,20 +155,22 @@ def render_material_overlay(frame_bgr: np.ndarray, material_mask: np.ndarray, al
 def render_colorized_mask(material_mask: np.ndarray) -> np.ndarray:
     """Create a colorized visualization of a material segmentation mask.
     
-    The output is an RGB image where each pixel color corresponds to its DMS46 class ID.
+    The output is an RGB image where each pixel color corresponds to its DMS46 model class index.
     This is useful for display/legend generation without needing the original frame.
     
     Returns:
-        HxWx3 RGB image with colorized material classes.
+        HxWx3 BGR image with colorized material classes (OpenCV BGR format).
     """
-    from ..models.material_segmenter import DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
+    from ..models.material_segmenter import DMS46_TAXONOMY_IDS, DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
     
-    # Build BGR lookup table
+    # Build BGR lookup table indexed by model class index (0-45)
     lut_bgr = [None] * 46
-    for dms46_id, local_id in DMS46_TO_LOCAL.items():
-        if local_id > 0 and local_id < len(DMS46_CLASS_COLOURS):
-            color = DMS46_CLASS_COLOURS[local_id]  # (R, G, B) tuple
-            lut_bgr[dms46_id] = (color[2], color[1], color[0])  # Convert RGB to BGR for OpenCV
+    for model_class_idx in range(46):
+        taxonomy_id = DMS46_TAXONOMY_IDS[model_class_idx]
+        local_id = DMS46_TO_LOCAL.get(taxonomy_id, 0)
+        if local_id > 0 and model_class_idx < len(DMS46_CLASS_COLOURS):
+            color = DMS46_CLASS_COLOURS[model_class_idx]  # (R, G, B) tuple
+            lut_bgr[model_class_idx] = (color[2], color[1], color[0])  # Convert RGB to BGR for OpenCV
     
     # Create output image
     h, w = material_mask.shape
@@ -172,11 +178,11 @@ def render_colorized_mask(material_mask: np.ndarray) -> np.ndarray:
     
     # Apply colors
     mask_uint8 = material_mask.astype(np.uint8)
-    for dms46_id in range(46):
-        if lut_bgr[dms46_id] is not None:
-            class_pixels = (mask_uint8 == dms46_id)
+    for model_class_idx in range(46):
+        if lut_bgr[model_class_idx] is not None:
+            class_pixels = (mask_uint8 == model_class_idx)
             if class_pixels.any():
-                colorized[class_pixels] = lut_bgr[dms46_id]
+                colorized[class_pixels] = lut_bgr[model_class_idx]
     
     return colorized
 
@@ -185,9 +191,9 @@ def render_material_legend(class_names=None, colors=None, shape=(200, 400), font
     """Generate a material segmentation legend image.
     
     Returns:
-        RGB image with a legend showing class names and colors.
+        BGR image with a legend showing class names and colors (OpenCV BGR format).
     """
-    from ..models.material_segmenter import DMS46_TO_LOCAL, DMS46_CLASS_COLOURS, DMS46_CLASS_NAMES, DMS46_CLASS_DISPLAY_NAMES
+    from ..models.material_segmenter import DMS46_TAXONOMY_IDS, DMS46_TO_LOCAL, DMS46_CLASS_COLOURS, DMS46_CLASS_DISPLAY_NAMES
     
     if class_names is None:
         class_names = DMS46_CLASS_DISPLAY_NAMES
@@ -198,23 +204,26 @@ def render_material_legend(class_names=None, colors=None, shape=(200, 400), font
     h, w = shape
     legend = np.ones((h, w, 3), dtype=np.uint8) * 255  # White background
     
-    # Display only the relevant classes (1-45, excluding background 0)
-    # Show classes that are actually in the mapping
+    # Display only the relevant classes - iterate over model class indices (0-45)
+    # Show classes that map to non-background local classes
     classes_to_show = []
-    for dms46_id in range(1, 46):  # Skip background (0)
-        if dms46_id in DMS46_TO_LOCAL:
-            local_idx = DMS46_TO_LOCAL[dms46_id]
-            if local_idx > 0 and local_idx < len(class_names):
-                name = class_names[local_idx - 1]  # Adjust for 0-indexed display names
-                # Check if this class has a color defined
-                if dms46_id < len(colors) and colors[dms46_id]:
-                    classes_to_show.append((dms46_id, name, colors[dms46_id]))
+    for model_class_idx in range(1, 46):  # Skip background (0)
+        taxonomy_id = DMS46_TAXONOMY_IDS[model_class_idx]
+        local_idx = DMS46_TO_LOCAL.get(taxonomy_id, 0)
+        if local_idx > 0 and local_idx - 1 < len(class_names):
+            name = class_names[local_idx - 1]  # Adjust for 0-indexed display names
+            # Check if this class has a color defined
+            if model_class_idx < len(colors) and colors[model_class_idx]:
+                # Convert RGB to BGR for OpenCV
+                color_rgb = colors[model_class_idx]
+                color_bgr = (color_rgb[2], color_rgb[1], color_rgb[0])
+                classes_to_show.append((model_class_idx, name, color_bgr))
     
     # Draw legend
     cell_h = (h - 20) // max(len(classes_to_show), 1)
     y_text = 20
     
-    for dms46_id, name, color_bgr in classes_to_show[:20]:  # Limit to 20 classes
+    for model_class_idx, name, color_bgr in classes_to_show[:20]:  # Limit to 20 classes
         # Draw color swatch
         x1 = 20
         y1 = y_text
