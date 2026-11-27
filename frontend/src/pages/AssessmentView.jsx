@@ -54,24 +54,28 @@ export default function AssessmentView() {
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
 
   // The AI analysis linked to the currently selected building profile (Section 1).
   // Section 2 displays this analysis's read-only defect metrics automatically.
   const selectedProfile = profiles.find((p) => p.id === selectedProfileId) || null;
   const linkedAnalysisId = selectedProfile?.ai_analysis_id || null;
   const linkedAnalysis =
-    savedAnalyses.find((a) => a.id === linkedAnalysisId) || null;
+    savedAnalyses.find((a) => a && a.id === linkedAnalysisId) || null;
   const readOnlyMetrics = linkedAnalysis?.crack_metrics || {};
 
   // Derive a human-readable reason why the Run button is disabled.
   let disabledReason = '';
-  if (!selectedProfileId) {
+  if (loading) {
+    disabledReason = 'Loading building profiles and saved analyses...';
+  } else if (!selectedProfileId) {
     disabledReason = 'Select or create a building profile first.';
   } else if (!linkedAnalysisId) {
     disabledReason =
       'No completed AI inspection analysis is linked to this building profile. Link an inspection analysis before running the seismic assessment.';
   } else if (!linkedAnalysis) {
-    disabledReason = 'The linked AI analysis was not found. Please relink an analysis.';
+    disabledReason =
+      'The linked AI analysis could not be found. It may have been deleted or is unavailable. Please relink an analysis.';
   } else if (
     !readOnlyMetrics ||
     typeof readOnlyMetrics.frames_analyzed === 'undefined' ||
@@ -83,8 +87,18 @@ export default function AssessmentView() {
   const [statusMessage, setStatusMessage] = useState('');
 
   useEffect(() => {
-    loadInitialData();
-    loadSavedAnalyses();
+    let cancelled = false;
+    (async () => {
+      try {
+        await Promise.all([loadInitialData(), loadSavedAnalyses()]);
+      } catch (err) {
+        console.error(err);
+      }
+      if (!cancelled) setLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function loadInitialData() {
@@ -315,7 +329,7 @@ export default function AssessmentView() {
                     className="w-full rounded border border-slate-300 p-1.5 text-xs focus:ring-2 focus:ring-sky-500"
                   >
                     <option value="">-- No AI Analysis Linked --</option>
-                    {savedAnalyses.map((a) => (
+                    {savedAnalyses.filter(Boolean).map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.analysis_name} — {a.inspection_date}{' '}
                         <span className="text-[10px] text-slate-500 font-mono">
@@ -354,7 +368,7 @@ export default function AssessmentView() {
             </p>
 
             {/* AI analysis linked to the selected building profile — read-only */}{
-              linkedAnalysisId ? (
+              linkedAnalysisId && linkedAnalysis ? (
                 <>
                   <div className="mt-2 mb-3 bg-slate-50 rounded-lg p-3">
                     <div className="text-xs font-medium text-slate-600 mb-1">
@@ -413,6 +427,10 @@ export default function AssessmentView() {
                     Metrics are read-only and sourced automatically from the AI inspection analysis linked to this building profile. They cannot be edited here.
                   </p>
                 </>
+              ) : linkedAnalysisId ? (
+                <p className="mt-3 text-[10px] text-amber-700 font-medium">
+                  The linked AI analysis could not be found. It may have been deleted or is unavailable. Please relink an analysis.
+                </p>
               ) : (
                 <p className="mt-3 text-[10px] text-slate-400">
                   No AI analysis is linked to this building profile. Link one in the Add New Building Profile form or edit the profile to associate an analysis.
