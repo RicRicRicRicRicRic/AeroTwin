@@ -238,6 +238,16 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
         "ai_analysis_id",
         "ALTER TABLE building_profiles ADD COLUMN ai_analysis_id TEXT",
     ),
+    (
+        "building_profiles",
+        "address",
+        "ALTER TABLE building_profiles ADD COLUMN address TEXT",
+    ),
+    (
+        "building_profiles",
+        "year_built",
+        "ALTER TABLE building_profiles ADD COLUMN year_built INTEGER",
+    ),
 )
 
 

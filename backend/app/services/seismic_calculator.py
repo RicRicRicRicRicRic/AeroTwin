@@ -210,6 +210,26 @@ class ProfileAlreadyExistsError(Exception):
     """A building profile with the same name exists (API maps to HTTP 409)."""
 
 
+def compute_sva_score(subscores: dict[str, float]) -> float:
+    """Pure weighted SVA index (0-100) from normalised subscores.
+
+    Applies available-weight normalisation when a factor is missing.
+    """
+    weights = {
+        "crack_severity": 0.35,
+        "element_criticality": 0.25,
+        "material_baseline": 0.15,
+        "stories": 0.15,
+        "year_built": 0.10,
+    }
+    available = {k: v for k, v in subscores.items() if k in weights}
+    avail_w = sum(weights[k] for k in available)
+    if avail_w <= 0:
+        return 0.0
+    raw = sum(available[k] * (weights[k] / avail_w) for k in available)
+    return round(100.0 * raw, 2)
+
+
 def classify_vulnerability(score: float) -> str:
     """Map a 0-100 score onto its standardised classification tier."""
     for upper_bound, label in CLASSIFICATION_TIERS:
@@ -380,84 +400,130 @@ def _build_recommendations(
     return recommendations
 
 
+def _stories_subscore(stories: int) -> float:
+    if stories <= 2:
+        return 0.20
+    if stories <= 5:
+        return 0.50
+    if stories <= 10:
+        return 0.80
+    return 1.00
+
+
+def _year_built_subscore(year: int) -> float:
+    if year >= 2015:
+        return 0.20
+    if year >= 2000:
+        return 0.50
+    if year >= 1980:
+        return 0.80
+    return 1.00
+
+
+def _material_baseline_subscore(material_distribution: dict[str, float] | None) -> float | None:
+    if not material_distribution:
+        return None
+    steel = 0.0
+    concrete = 0.0
+    masonry = 0.0
+    total = 0.0
+    for name, pct in material_distribution.items():
+        lname = name.lower()
+        if "metal" in lname or "steel" in lname:
+            steel += pct
+        elif "concrete" in lname or "cement" in lname:
+            concrete += pct
+        elif "brick" in lname or "masonry" in lname:
+            masonry += pct
+        total += pct
+    if total <= 0:
+        return None
+    # weighted average of category subscores by share
+    score = (steel * 0.30 + concrete * 0.60 + masonry * 0.85) / total
+    if score == 0.0:
+        return None
+    return _clamp01(score)
+
+
 def calculate_vulnerability(
     profile: BuildingProfileResponse,
     defects: DefectSummary | None,
 ) -> SeismicAssessmentResult:
-    """Compute the deterministic vulnerability score for a building.
-
-    Score = 100 x sum(normalised factor x weight), rounded to 2 decimals.
-    Weights always sum to 1.0: when element damage states or material
-    distribution are unavailable, their weights are redistributed
-    proportionally across the remaining factors.
-    """
     summary = defects if defects is not None else DefectSummary()
 
-    values: dict[str, float] = {
-        "age": _clamp01(max(profile.structure_age_years, 0.0) / AGE_FULL_YEARS),
-        "construction": CONSTRUCTION_FACTORS[ConstructionType(profile.construction_type)],
-        "stories": _clamp01((max(profile.num_stories, 1) - 1) / (STORIES_FULL - 1.0)),
-        "compliance": COMPLIANCE_FACTORS[CodeCompliance(profile.code_compliance)],
-        "crack_intensity": (
-            _clamp01(summary.mean_area_ratio / AREA_RATIO_FULL_PERCENT)
-            + _clamp01(summary.mean_width_px / WIDTH_FULL_PX)
-        )
-        / 2.0,
-        "extent": (
-            _clamp01(summary.frames_with_cracks / summary.frames_analyzed)
-            if summary.frames_analyzed > 0
-            else 0.0
-        ),
+    # Crack severity consolidated
+    crack_intensity = (
+        _clamp01(summary.mean_area_ratio / 2.0) + _clamp01(summary.mean_width_px / 5.0)
+    ) / 2.0
+    extent = (
+        _clamp01(summary.frames_with_cracks / summary.frames_analyzed)
+        if summary.frames_analyzed > 0
+        else 0.0
+    )
+    crack_severity = _clamp01((crack_intensity + extent) / 2.0)
+
+    # Element criticality: derived from ArchiVision classes; unavailable if None
+    element_criticality = summary.element_criticality
+
+    # Material baseline
+    material_baseline = _material_baseline_subscore(summary.material_distribution)
+
+    # Stories
+    stories_sub = _stories_subscore(profile.num_stories)
+
+    # Year built
+    year_sub = _year_built_subscore(profile.year_built)
+
+    weights_original = {
+        "crack_severity": 0.35,
+        "element_criticality": 0.25,
+        "material_baseline": 0.15,
+        "stories": 0.15,
+        "year_built": 0.10,
     }
+    values = {
+        "crack_severity": crack_severity,
+        "stories": stories_sub,
+        "year_built": year_sub,
+    }
+    if element_criticality is not None:
+        values["element_criticality"] = element_criticality
+    if material_baseline is not None:
+        values["material_baseline"] = material_baseline
 
-    # Material consistency factor (only when material data is available).
-    material_factor: float | None = None
-    if summary.material_distribution is not None:
-        material_factor = _material_consistency_factor(
-            summary.material_distribution, profile.construction_type
-        )
-    if material_factor is not None:
-        values["material_consistency"] = material_factor
+    available_total = sum(weights_original[k] for k in values)
+    adjusted = {}
+    for k in values:
+        adjusted[k] = weights_original[k] / available_total
 
-    base_weights: dict[str, float] = {**PROFILE_WEIGHTS, **DEFECT_WEIGHTS}
-
-    # Determine which factors are active (have values).
-    active_names: list[str] = list(PROFILE_WEIGHTS.keys()) + [
-        "crack_intensity",
-        "extent",
-    ]
-    if summary.element_damage_states is not None:
-        active_names.append("element_damage")
-        values["element_damage"] = _element_damage_factor(summary.element_damage_states)
-    if material_factor is not None:
-        active_names.append("material_consistency")
-
-    # Build weights only for active factors, normalised to sum to 1.0.
-    active_total = sum(base_weights[name] for name in active_names)
-    weights = {name: base_weights[name] / active_total for name in active_names}
-
-    contributions = [
-        FactorContribution(
-            name=name,
+    contributions = []
+    for name in ["crack_severity", "element_criticality", "material_baseline", "stories", "year_built"]:
+        if name not in values:
+            continue
+        disp_name = {
+            "crack_severity": "Crack Severity",
+            "element_criticality": "Element Criticality",
+            "material_baseline": "Material Baseline",
+            "stories": "Number of Stories",
+            "year_built": "Year Built",
+        }[name]
+        contributions.append(FactorContribution(
+            name=disp_name,
             value=round(values[name], 6),
-            weight=round(weights[name], 6),
-            contribution=round(values[name] * weights[name], 6),
-        )
-        for name in FACTOR_ORDER
-        if name in weights
-    ]
-    raw_score = sum(values[name] * weights[name] for name in FACTOR_ORDER if name in weights)
+            weight=round(adjusted[name], 6),
+            contribution=round(values[name] * adjusted[name], 6),
+        ))
+    raw_score = sum(values[name] * adjusted[name] for name in values)
     score = round(100.0 * raw_score, 2)
     classification = classify_vulnerability(score)
-
     return SeismicAssessmentResult(
+        scoring_version="v2",
         vulnerability_score=score,
         classification=classification,
         factors=contributions,
         defect_summary=summary,
-        recommendations=_build_recommendations(classification, profile, summary),
+        recommendations=[],
     )
-
 
 # ---------------------------------------------------------------------------
 # Persistence: building profiles
@@ -468,13 +534,13 @@ def _utc_now() -> datetime:
 
 
 def _row_to_profile(row: Any) -> BuildingProfileResponse:
+    year_built = row["year_built"] if "year_built" in row.keys() and row["year_built"] is not None else (2025 - int(row["structure_age_years"] or 0))
     return BuildingProfileResponse(
         id=row["id"],
         name=row["name"],
-        structure_age_years=row["structure_age_years"],
-        construction_type=ConstructionType(row["construction_type"]),
+        address=row["address"] if "address" in row.keys() else None,
+        year_built=year_built,
         num_stories=row["num_stories"],
-        code_compliance=CodeCompliance(row["code_compliance"]),
         notes=row["notes"],
         ai_analysis_id=row["ai_analysis_id"],
         created_at=datetime.fromisoformat(row["created_at"]),
@@ -500,17 +566,15 @@ def create_building_profile(
         connection.execute(
             """
             INSERT INTO building_profiles (
-                id, name, structure_age_years, construction_type,
-                num_stories, code_compliance, notes, ai_analysis_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, name, address, year_built, num_stories, notes, ai_analysis_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 profile_id,
                 name,
-                payload.structure_age_years,
-                payload.construction_type.value,
+                payload.address,
+                payload.year_built,
                 payload.num_stories,
-                payload.code_compliance.value,
                 payload.notes,
                 payload.ai_analysis_id,
                 created_at.isoformat(),
@@ -735,6 +799,49 @@ def derive_element_damage_states(
     return counts
 
 
+def derive_element_criticality(
+    element_output_dir: Path,
+    crack_output_dir: Path,
+) -> float | None:
+    """Derive element criticality from ArchiVision classes and crack overlap.
+
+    Returns a 0-1 subscore or None when no elements could be evaluated.
+    """
+    if not element_output_dir.is_dir() or not crack_output_dir.is_dir():
+        return None
+    CRIT = {1: 0.20, 2: 0.20, 3: 0.85, 4: 0.55, 5: 0.55}
+    cracked_crits = []
+    evaluated = 0
+    for element_path in sorted(element_output_dir.glob("mask_*.png")):
+        frame_id = element_path.stem.removeprefix("mask_")
+        crack_path = crack_output_dir / f"crack_mask_{frame_id}.png"
+        elements = cv2.imread(str(element_path), cv2.IMREAD_UNCHANGED)
+        if elements is None or not crack_path.is_file():
+            continue
+        cracks = cv2.imread(str(crack_path), cv2.IMREAD_UNCHANGED)
+        if cracks is None or elements.shape != cracks.shape:
+            continue
+        crack_bool = cracks > 0
+        for class_index in (int(v) for v in np.unique(elements) if v > 0):
+            if class_index not in CRIT:
+                continue
+            class_mask = (elements == class_index).astype(np.uint8)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(class_mask, connectivity=8)
+            for comp in range(1, count):
+                area = int(stats[comp, cv2.CC_STAT_AREA])
+                if area <= 0:
+                    continue
+                density = float(crack_bool[labels == comp].mean())
+                evaluated += 1
+                if density > 0:
+                    cracked_crits.append(CRIT[class_index])
+    if evaluated == 0:
+        return None
+    if not cracked_crits:
+        return 0.0
+    return _clamp01(float(sum(cracked_crits) / len(cracked_crits)))
+
+
 def aggregate_defect_metrics(
     crack_job_id: str | None,
     element_job_id: str | None,
@@ -806,48 +913,33 @@ def aggregate_defect_metrics(
             )
 
             element_states: dict[str, int] | None = None
-            # Try to derive element damage states from the saved element outputs
-            if "elements" in output_map:
-                elem_base = Path(output_map["elements"][0]["original_path"]).parent.parent / "elements"
+            element_criticality: float | None = None
+            if "element" in output_map:
+                elem_base = Path(output_map["element"][0]["original_path"]).parent
+                crack_base = None
+                if "crack" in output_map:
+                    crack_base = Path(output_map["crack"][0]["original_path"]).parent
                 if elem_base.is_dir():
-                    # Use the derive_element_damage_states function with the saved analysis paths
-                    from ..services.seismic_calculator import derive_element_damage_states as _derive
-
-                    # Get the crack output dir from the saved analysis outputs
-                    crack_output_dir = None
-                    for out in outputs:
-                        if out["category"] == "crack":
-                            # Find the crack output directory
-                            crack_rel = out["relative_path"]
-                            break
-                    # Try to find crack output from the analysis root
-                    import os
-                    analysis_root = settings.saved_ai_analyses_dir / ai_analysis_id
-                    if analysis_root.is_dir():
-                        possible_crack = analysis_root / "crack"
-                        if possible_crack.is_dir():
-                            crack_output_dir = possible_crack
-
-                    if crack_output_dir is not None and elem_base.is_dir():
-                        element_states = _derive(elem_base, crack_output_dir)
-                    elif crack_output_dir is None and elem_base.is_dir():
-                        # No crack output available - all elements are "intact" by default
-                        total_elements = 0
-                        for epath in elem_base.glob("mask_*.png"):
-                            total_elements += 1
+                    if crack_base is not None and crack_base.is_dir():
+                        element_states = derive_element_damage_states(elem_base, crack_base)
+                        element_criticality = derive_element_criticality(elem_base, crack_base)
+                    else:
+                        total_elements = len(list(elem_base.glob("mask_*.png")))
                         if total_elements > 0:
                             element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
-                if element_states is None:
-                    # Fallback: check element_metrics for elements_by_label
-                    if isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
-                        total_elements = sum(element_metrics.get("elements_by_label", {}).values())
-                        if total_elements > 0:
-                            element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
+                            element_criticality = None
+                if element_states is None and isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
+                    total_elements = sum(element_metrics.get("elements_by_label", {}).values())
+                    if total_elements > 0:
+                        element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
+                        element_criticality = None
             elif isinstance(element_metrics, dict) and element_metrics.get("elements_by_label"):
                 total_elements = sum(element_metrics.get("elements_by_label", {}).values())
                 if total_elements > 0:
                     element_states = {"intact": total_elements, "minor": 0, "moderate": 0, "severe": 0}
+                    element_criticality = None
             defect_summary.element_damage_states = element_states
+            defect_summary.element_criticality = element_criticality
 
             # Material distribution from saved AI analysis
             if isinstance(material_metrics, dict) and material_metrics.get("material_distribution"):
@@ -906,6 +998,7 @@ def aggregate_defect_metrics(
         defect_summary = DefectSummary()
 
     element_states: dict[str, int] | None = None
+    element_criticality: float | None = None
     if element_job_id and crack_job_id:
         element_row = get_job_record(element_job_id, db_path)
         crack_row = get_job_record(crack_job_id, db_path)
@@ -913,12 +1006,14 @@ def aggregate_defect_metrics(
         crack_out = Path(crack_row["output_dir"]) if crack_row and crack_row["output_dir"] else None
         if element_out is not None and crack_out is not None:
             element_states = derive_element_damage_states(element_out, crack_out)
+            element_criticality = derive_element_criticality(element_out, crack_out)
         if element_states is None:
             logger.warning(
                 "Element damage states unavailable (job outputs missing or empty); "
                 "the element factor weight will be redistributed."
             )
     defect_summary.element_damage_states = element_states
+    defect_summary.element_criticality = element_criticality
     return defect_summary
 
 

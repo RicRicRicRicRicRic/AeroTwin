@@ -1,4 +1,7 @@
 {
   "$schema": "https://app.kilo.ai/config.json",
-  "snapshot": false
+  "snapshot": false,
+  "instructions": [
+    ".kilo/rules/cline-rules.md"
+  ]
 }

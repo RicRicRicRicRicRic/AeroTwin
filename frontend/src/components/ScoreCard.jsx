@@ -94,6 +94,9 @@ export default function ScoreCard({ assessment, className = '' }) {
           <div className="mt-0.5 font-mono text-[11px] text-slate-400">
             assessment {String(assessment.assessment_id || '').slice(0, 12)}
           </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">
+            SVA Scoring Model: {result?.scoring_version || 'legacy'}
+          </div>
         </div>
         <VulnerabilityBadge
           classification={result.classification}

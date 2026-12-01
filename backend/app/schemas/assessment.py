@@ -41,12 +41,9 @@ class BuildingProfileCreate(BaseModel):
     """Payload for ``POST /api/assessment/profiles``."""
 
     name: str = Field(min_length=1, max_length=200, description="Unique building name.")
-    structure_age_years: float = Field(
-        ge=0.0, le=150.0, description="Age of the structure in years at inspection."
-    )
-    construction_type: ConstructionType
+    address: str | None = Field(default=None, max_length=500, description="Building address.")
+    year_built: int = Field(ge=1800, le=2100, description="Year the building was constructed.")
     num_stories: int = Field(default=1, ge=1, le=200)
-    code_compliance: CodeCompliance = CodeCompliance.UNKNOWN
     notes: str | None = Field(default=None, max_length=2000)
     ai_analysis_id: str | None = Field(
         default=None,
@@ -59,6 +56,9 @@ class BuildingProfileResponse(BuildingProfileCreate):
 
     id: str
     created_at: datetime
+    structure_age_years: float = 0.0
+    construction_type: str = "unknown"
+    code_compliance: str = "unknown"
 
 
 class SeismicCalculationRequest(BaseModel):
@@ -103,6 +103,10 @@ class DefectSummary(BaseModel):
         default=None,
         description="Counts per element damage state (intact/minor/moderate/severe).",
     )
+    element_criticality: float | None = Field(
+        default=None,
+        description="Element criticality subscore 0-1 derived from ArchiVision classes.",
+    )
     # --- Material segmentation (DMS46) -----------------------------------
     material_distribution: dict[str, float] | None = Field(
         default=None,
@@ -129,6 +133,7 @@ class FactorContribution(BaseModel):
 class SeismicAssessmentResult(BaseModel):
     """Deterministic output of the seismic vulnerability scoring engine."""
 
+    scoring_version: str = Field(default="v2", description="Scoring model version.")
     vulnerability_score: float = Field(ge=0.0, le=100.0)
     classification: str = Field(description="Low / Moderate / Substantial / Severe / Critical.")
     factors: list[FactorContribution]

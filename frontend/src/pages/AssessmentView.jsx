@@ -9,27 +9,12 @@ import api, { waitForAssessment } from '../services/api.js';
  * The form's `address` has no backend column, so it is preserved in `notes`.
  */
 function buildProfilePayload(form) {
-  const constructionMap = {
-    reinforced_concrete: 'rc_frame',
-    unreinforced_masonry: 'unreinforced_masonry',
-    confined_masonry: 'reinforced_masonry',
-    steel_frame: 'steel',
-    timber: 'timber',
-  };
-  const complianceMap = {
-    high: 'compliant',
-    moderate: 'partially_compliant',
-    low: 'non_compliant',
-  };
   const year = Number(form.year_built);
-  const age = Number.isFinite(year) ? new Date().getFullYear() - year : 0;
   return {
     name: form.name,
-    structure_age_years: Math.min(150, Math.max(0, age)),
-    construction_type: constructionMap[form.construction_type] || 'unknown',
+    address: form.address || undefined,
+    year_built: Number.isFinite(year) ? year : undefined,
     num_stories: Number(form.stories) || 1,
-    code_compliance: complianceMap[form.code_compliance] || 'unknown',
-    notes: form.address ? `Address: ${form.address}` : undefined,
     ai_analysis_id: form.ai_analysis_id || undefined,
   };
 }
@@ -45,10 +30,8 @@ export default function AssessmentView() {
   const [profileForm, setProfileForm] = useState({
     name: 'Metropolitan Tower Block B',
     address: '450 Seismic Way, Sector 4',
-    construction_type: 'reinforced_concrete',
     year_built: 1985,
     stories: 12,
-    code_compliance: 'moderate',
     ai_analysis_id: '',
   });
 
@@ -224,8 +207,7 @@ export default function AssessmentView() {
                 <option value="">-- Choose Profile --</option>
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name} ({p.construction_type}, built{' '}
-                    {new Date().getFullYear() - Math.round(p.structure_age_years || 0)})
+                    {p.name} (built {p.year_built})
                   </option>
                 ))}
               </select>
@@ -254,38 +236,6 @@ export default function AssessmentView() {
                     onChange={(e) => setProfileForm({ ...profileForm, address: e.target.value })}
                     className="w-full rounded border border-slate-300 p-1.5 text-xs"
                   />
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] text-slate-500">Construction Type</label>
-                    <select
-                      value={profileForm.construction_type}
-                      onChange={(e) =>
-                        setProfileForm({ ...profileForm, construction_type: e.target.value })
-                      }
-                      className="w-full rounded border border-slate-300 p-1.5 text-xs"
-                    >
-                      <option value="reinforced_concrete">Reinforced Concrete</option>
-                      <option value="unreinforced_masonry">Unreinforced Masonry</option>
-                      <option value="confined_masonry">Confined Masonry</option>
-                      <option value="steel_frame">Steel Frame</option>
-                      <option value="timber">Timber</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-500">Compliance</label>
-                    <select
-                      value={profileForm.code_compliance}
-                      onChange={(e) =>
-                        setProfileForm({ ...profileForm, code_compliance: e.target.value })
-                      }
-                      className="w-full rounded border border-slate-300 p-1.5 text-xs"
-                    >
-                      <option value="high">High (Modern Seismic)</option>
-                      <option value="moderate">Moderate</option>
-                      <option value="low">Low (Pre-Code)</option>
-                    </select>
-                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
