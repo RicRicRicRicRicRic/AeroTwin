@@ -1,10 +1,11 @@
 """Unit and integration tests for Phase 4: seismic scoring & report generation.
 
-Validates that the scoring engine is deterministic and repeatable, that the
-documented weighted formula produces the expected numbers, that edge cases
-(missing profile, unknown metadata, zero-defect buildings, absent element
-damage) are handled cleanly, that metrics flow through ``aerotwin.db``, and
-that reports land in ``data/outputs/``.
+Validates that the SVA v3 nine-factor scoring engine is deterministic and
+repeatable, that the documented weighted formula produces the expected numbers,
+that the four new Building Profile factors are scored from user-confirmed
+inputs, that missing/unknown factors are handled with available-weight
+normalisation and reported via ``coverage``, that metrics flow through
+``aerotwin.db``, and that reports land in ``data/outputs/``.
 """
 
 from __future__ import annotations
@@ -25,11 +26,15 @@ from app.main import app
 from app.schemas.assessment import (
     BuildingProfileCreate,
     BuildingProfileResponse,
-    CodeCompliance,
-    ConstructionType,
     DefectSummary,
+    DuctilityClass,
+    IrregularityStatus,
+    LiquefactionSusceptibility,
     SeismicAssessmentResult,
     SeismicCalculationRequest,
+    SeismicRetrofitStatus,
+    SiteClass,
+    StructuralSystem,
 )
 from app.schemas.processing import CrackFrameMetrics
 from app.schemas.reports import ReportFormat, ReportGenerateRequest, ReportSummary
@@ -40,6 +45,7 @@ from app.services.seismic_calculator import (
     ProfileNotFoundError,
     calculate_vulnerability,
     classify_vulnerability,
+    compute_sva_score,
     create_assessment,
     create_building_profile,
     derive_element_damage_states,
@@ -50,14 +56,19 @@ from app.services.seismic_calculator import (
 
 
 def make_profile(**overrides: object) -> BuildingProfileCreate:
-    """Documented reference profile: 40 years, unreinforced masonry, 3 stories."""
+    """Reference v3 profile with every factor available (deterministic scoring)."""
     payload: dict[str, object] = {
         "name": "Municipal Hall",
-        "structure_age_years": 40.0,
-        "construction_type": ConstructionType.UNREINFORCED_MASONRY,
+        "year_built": 1985,
         "num_stories": 3,
-        "code_compliance": CodeCompliance.PARTIALLY_COMPLIANT,
         "notes": "Reference profile for deterministic scoring tests.",
+        "structural_system": StructuralSystem.RC_MOMENT_FRAME,
+        "ductility_class": DuctilityClass.UNKNOWN,
+        "site_class": SiteClass.D,
+        "liquefaction_susceptibility": LiquefactionSusceptibility.MODERATE,
+        "irregularity_status": IrregularityStatus.ASSESSED_NONE,
+        "irregularities": [],
+        "retrofit_status": SeismicRetrofitStatus.NONE,
     }
     payload.update(overrides)
     return BuildingProfileCreate(**payload)  # type: ignore[arg-type]
@@ -74,7 +85,7 @@ def profile_response(**overrides: object) -> BuildingProfileResponse:
 
 
 def make_defects(**overrides: object) -> DefectSummary:
-    """Reference defect summary: 4 frames inspected, 2 with cracks."""
+    """Reference defect summary: 4 frames inspected, 2 with cracks, all AI inputs."""
     payload: dict[str, object] = {
         "frames_analyzed": 4,
         "frames_with_cracks": 2,
@@ -83,6 +94,8 @@ def make_defects(**overrides: object) -> DefectSummary:
         "mean_length_px": 80.0,
         "longest_crack_px": 90.0,
         "total_crack_pixels": 480,
+        "element_criticality": 0.6,
+        "material_distribution": {"Concrete": 80.0, "Metal": 20.0},
     }
     payload.update(overrides)
     return DefectSummary(**payload)  # type: ignore[arg-type]
@@ -150,6 +163,7 @@ def test_calculate_vulnerability_is_deterministic_and_repeatable() -> None:
 
     assert first.vulnerability_score == second.vulnerability_score
     assert first.classification == second.classification
+    assert first.coverage == second.coverage
     assert [f.model_dump() for f in first.factors] == [
         f.model_dump() for f in second.factors
     ]
@@ -157,64 +171,93 @@ def test_calculate_vulnerability_is_deterministic_and_repeatable() -> None:
     assert 0.0 <= first.vulnerability_score <= 100.0
 
 
+def test_documented_hypothetical_scores_68_5() -> None:
+    """The task's hypothetical nine-factor test: SVA = 0.6850 → 68.50/100."""
+    subscores = {
+        "crack_severity": 0.80,
+        "element_criticality": 0.60,
+        "material_baseline": 0.50,
+        "structural_system": 0.60,
+        "site_conditions": 0.65,
+        "structural_irregularities": 0.80,
+        "stories": 0.80,
+        "year_built": 0.60,
+        "retrofit_status": 0.50,
+    }
+    assert compute_sva_score(subscores) == 68.5
+
+
 def test_expected_score_matches_documented_formula() -> None:
     result = calculate_vulnerability(profile_response(), make_defects())
 
-    # Hand-computed from the documented weights (element & material factors unavailable):
-    # Profile weights sum: age 0.10 + construction 0.12 + stories 0.05 + compliance 0.08 = 0.35
-    # Defect weights sum: crack_intensity 0.30 + extent 0.10 = 0.40
-    # Total active = 0.75
-    #   age:      0.8    × (0.10/0.75) = 0.1067
-    #   construction: 0.75 × (0.12/0.75) = 0.1200
-    #   stories:  2/9    × (0.05/0.75) = 0.0148
-    #   compliance: 0.4  × (0.08/0.75) = 0.0427
-    #   crack_intensity: 0.5 × (0.30/0.75) = 0.2000
-    #   extent:      0.5 × (0.10/0.75) = 0.0667
-    #   Total = 0.5509 × 100 = 55.09
-    assert result.vulnerability_score == pytest.approx(55.09, abs=0.05)
+    # Hand-computed from the v3 weights (all nine factors available):
+    #   crack_severity:      0.50 × 0.25 = 0.1250
+    #   element_criticality: 0.60 × 0.15 = 0.0900
+    #   material_baseline:   0.54 × 0.05 = 0.0270
+    #   structural_system:   0.60 × 0.15 = 0.0900
+    #   site_conditions:     0.65 × 0.10 = 0.0650
+    #   irregularities:      0.20 × 0.15 = 0.0300
+    #   stories:             0.50 × 0.05 = 0.0250
+    #   year_built:          0.80 × 0.05 = 0.0400
+    #   retrofit_status:     0.80 × 0.05 = 0.0400
+    #   Total = 0.5320 × 100 = 53.20
+    assert result.vulnerability_score == pytest.approx(53.2, abs=0.05)
     assert result.classification == "Substantial"
-    assert sum(factor.weight for factor in result.factors) == pytest.approx(1.0, abs=1e-9)
-    assert "element_damage" not in {factor.name for factor in result.factors}
-    assert "material_consistency" not in {factor.name for factor in result.factors}
+    assert result.scoring_version == "v3"
+    assert result.coverage == pytest.approx(100.0, abs=1e-9)
+    assert len(result.factors) == 9
+    assert sum(factor.weight for factor in result.factors) == pytest.approx(
+        1.0, abs=1e-9
+    )
+    assert all(factor.available for factor in result.factors)
     assert result.recommendations[0].startswith("Commission a structural")
 
 
-def test_zero_defect_building_scores_profile_factors_only() -> None:
+def test_zero_defect_building_scores_available_factors_only() -> None:
     result = calculate_vulnerability(profile_response(), None)
 
     factors = {factor.name: factor for factor in result.factors}
-    assert factors["crack_intensity"].value == 0.0
-    assert factors["extent"].value == 0.0
-    # "element_damage" and "material_consistency" should be absent when there's no data.
-    assert "element_damage" not in {factor.name for factor in result.factors}
-    assert "material_consistency" not in {factor.name for factor in result.factors}
+    assert factors["Crack Severity"].value == 0.0
+    assert factors["Crack Severity"].available is True
+    # Element & material AI inputs are unavailable → weight redistributed.
+    assert factors["Element Criticality"].available is False
+    assert factors["Material Baseline"].available is False
     assert result.defect_summary.frames_analyzed == 0
-    # Profile only (4 factors). With the new weight distribution (sum 0.34),
-    # raw_score = 0.8×0.10 + 0.75×0.12 + (2/9)×0.05 + 0.4×0.08 = 0.2131
-    # Normalized score = 0.2131 / 0.34 × 100 ≈ 62.68, but with threshold adjustments
-    # and the classification boundaries we get Moderate. The exact value depends on
-    # how factors are weighted and normalized per the new scheme.
+    # Available weight = crack .25 + structural .15 + site .10 + irregular .15
+    #                    + stories .05 + year .05 + retrofit .05 = 0.80
+    assert result.coverage == pytest.approx(80.0, abs=1e-9)
     assert 0.0 < result.vulnerability_score < 100.0
-    # New weight distribution moves profile-only from "Low" to "Moderate".
-    assert result.classification == "Moderate"
 
 
-def test_unknown_profile_metadata_uses_neutral_factors() -> None:
+def test_unknown_profile_metadata_marks_new_factors_unavailable() -> None:
     profile = profile_response(
-        structure_age_years=0.0,
-        construction_type=ConstructionType.UNKNOWN,
-        num_stories=1,
-        code_compliance=CodeCompliance.UNKNOWN,
+        structural_system=None,
+        ductility_class=None,
+        site_class=None,
+        liquefaction_susceptibility=None,
+        irregularity_status=None,
+        irregularities=[],
+        retrofit_status=None,
     )
 
-    result = calculate_vulnerability(profile, make_defects())
+    result = calculate_vulnerability(
+        profile, make_defects(element_criticality=None, material_distribution=None)
+    )
 
-    factors = {factor.name: factor.value for factor in result.factors}
-    assert factors["age"] == 0.0
-    assert factors["stories"] == 0.0
-    assert factors["construction"] == 0.5  # neutral prior
-    assert factors["compliance"] == 0.6  # neutral prior
+    factors = {factor.name: factor for factor in result.factors}
+    for name in (
+        "Structural System",
+        "Site Conditions",
+        "Structural Irregularities",
+        "Seismic Retrofit Status",
+    ):
+        assert factors[name].available is False
+        assert factors[name].value is None
+    # Only crack + stories + year remain → coverage = 0.25 + 0.05 + 0.05 = 0.35
+    assert result.coverage == pytest.approx(35.0, abs=1e-9)
     assert result.vulnerability_score > 0.0
+    # Incomplete coverage is disclosed in the recommendations.
+    assert any("coverage" in r.lower() for r in result.recommendations)
 
 
 def test_classification_tier_boundaries() -> None:
@@ -230,19 +273,19 @@ def test_classification_tier_boundaries() -> None:
     assert classify_vulnerability(100.0) == "Critical"
 
 
-def test_element_damage_weight_is_redistributed_when_absent() -> None:
-    without_element = calculate_vulnerability(profile_response(), make_defects())
+def test_element_criticality_changes_coverage_and_score() -> None:
+    without_element = calculate_vulnerability(
+        profile_response(), make_defects(element_criticality=None)
+    )
     with_element = calculate_vulnerability(
         profile_response(),
-        make_defects(
-            element_damage_states={"intact": 1, "minor": 0, "moderate": 0, "severe": 3}
-        ),
+        make_defects(element_criticality=0.9),
     )
 
-    assert sum(f.weight for f in without_element.factors) == pytest.approx(1.0, abs=1e-9)
-    assert sum(f.weight for f in with_element.factors) == pytest.approx(1.0, abs=1e-9)
-    element_factor = {f.name: f for f in with_element.factors}["element_damage"]
-    assert element_factor.value == pytest.approx(0.75, abs=1e-6)  # 3 severe of 4
+    assert without_element.coverage < with_element.coverage
+    element_factor = {f.name: f for f in with_element.factors}["Element Criticality"]
+    assert element_factor.available is True
+    assert element_factor.value == pytest.approx(0.9, abs=1e-6)
     assert with_element.vulnerability_score > without_element.vulnerability_score
 
 
@@ -327,15 +370,15 @@ def test_run_seismic_assessment_job_writes_db_records(db_path: Path) -> None:
     assert first.completed_at is not None
     assert first.error is None
     assert first.result is not None
+    assert first.result.scoring_version == "v3"
+    assert len(first.result.factors) == 9
     # Defect metrics flowed from frame_defect_metrics into the result.
     assert first.result.defect_summary.frames_analyzed == 2
     assert first.result.defect_summary.frames_with_cracks == 1
-    # Area ratio averages over all inspected frames (4 % and 0 % → 2 %);
-    # width/length average only over frames that actually contain cracks.
     assert first.result.defect_summary.mean_area_ratio == pytest.approx(2.0)
     assert first.result.defect_summary.mean_width_px == pytest.approx(4.0)
     assert first.result.defect_summary.mean_length_px == pytest.approx(80.0)
-    assert first.result.vulnerability_score == first.vulnerability_score
+    assert first.vulnerability_score == first.result.vulnerability_score
     assert first.params["crack_job_id"] == crack_job_id
 
     # Re-running the same assessment reproduces the identical score.
@@ -421,6 +464,7 @@ def test_run_report_generation_writes_json_and_pdf(tmp_path: Path, db_path: Path
     assert summary.assessment_id == assessment_id
     assert summary.report_id == report_id
     assert summary.result.vulnerability_score > 0.0
+    assert summary.result.scoring_version == "v3"
     assert summary.building.name == "Municipal Hall"
 
     findings = json.loads(findings_path.read_text(encoding="utf-8"))
@@ -478,8 +522,6 @@ def test_report_embeds_visual_defect_maps(tmp_path: Path, db_path: Path) -> None
 def test_run_report_generation_records_unknown_assessment(
     tmp_path: Path, db_path: Path
 ) -> None:
-    # A report row must reference an existing assessment (FK), so request a
-    # different, nonexistent assessment id to exercise the guard.
     _, assessment_id = build_completed_assessment(db_path)
     report_id = report_generator.create_report(assessment_id, ReportFormat.JSON, db_path)
     request = ReportGenerateRequest(assessment_id="missing-assessment")
@@ -532,7 +574,9 @@ def test_api_profile_endpoints(client: TestClient) -> None:
     assert created.status_code == 201
     body = created.json()
     assert body["name"] == "API Profile Hall"
-    assert body["construction_type"] == "unreinforced_masonry"
+    assert body["structural_system"] == "rc_moment_frame"
+    assert body["site_class"] == "d"
+    assert body["retrofit_status"] == "none"
     assert client.post("/api/assessment/profiles", json=payload).status_code == 409
 
     listing = client.get("/api/assessment/profiles")
@@ -541,7 +585,7 @@ def test_api_profile_endpoints(client: TestClient) -> None:
 
     detail = client.get(f"/api/assessment/profiles/{body['id']}")
     assert detail.status_code == 200
-    assert detail.json()["code_compliance"] == "partially_compliant"
+    assert detail.json()["liquefaction_susceptibility"] == "moderate"
 
     assert client.get("/api/assessment/profiles/unknown-profile").status_code == 404
 
@@ -591,7 +635,8 @@ def test_api_assessment_and_report_workflow(client: TestClient) -> None:
     assert assessment["status"] == "completed"
     assert assessment["vulnerability_score"] > 0
     assert assessment["classification"]
-    assert assessment["result"]["factors"]
+    assert assessment["result"]["scoring_version"] == "v3"
+    assert len(assessment["result"]["factors"]) == 9
     assert assessment["result"]["recommendations"]
     listing = client.get("/api/assessment/assessments")
     assert any(item["assessment_id"] == assessment_id for item in listing.json())

@@ -37,10 +37,16 @@ from ..schemas.assessment import (
     CodeCompliance,
     ConstructionType,
     DefectSummary,
+    DuctilityClass,
     FactorContribution,
+    IrregularityStatus,
     JobStatus,
+    LiquefactionSusceptibility,
     SeismicAssessmentResult,
     SeismicCalculationRequest,
+    SeismicRetrofitStatus,
+    SiteClass,
+    StructuralSystem,
 )
 from .defect_metrics import fetch_job_metrics, summarize_crack_metrics
 
@@ -210,23 +216,99 @@ class ProfileAlreadyExistsError(Exception):
     """A building profile with the same name exists (API maps to HTTP 409)."""
 
 
-def compute_sva_score(subscores: dict[str, float]) -> float:
-    """Pure weighted SVA index (0-100) from normalised subscores.
+# ---------------------------------------------------------------------------
+# SVA v3 — nine-factor weighting model (weights sum to exactly 1.00)
+# ---------------------------------------------------------------------------
+#: Base weights of all nine v3 factors (they sum to 1.0).
+SVA_V3_WEIGHTS: dict[str, float] = {
+    "crack_severity": 0.25,
+    "element_criticality": 0.15,
+    "material_baseline": 0.05,
+    "structural_system": 0.15,
+    "site_conditions": 0.10,
+    "structural_irregularities": 0.15,
+    "stories": 0.05,
+    "year_built": 0.05,
+    "retrofit_status": 0.05,
+}
 
-    Applies available-weight normalisation when a factor is missing.
-    """
-    weights = {
-        "crack_severity": 0.35,
-        "element_criticality": 0.25,
-        "material_baseline": 0.15,
-        "stories": 0.15,
-        "year_built": 0.10,
+#: Canonical display order of the nine v3 factors (audit trail + dashboard).
+FACTOR_ORDER_V3: tuple[str, ...] = (
+    "crack_severity",
+    "element_criticality",
+    "material_baseline",
+    "structural_system",
+    "site_conditions",
+    "structural_irregularities",
+    "stories",
+    "year_built",
+    "retrofit_status",
+)
+
+#: Human-readable factor names for the audit trail / dashboard.
+FACTOR_DISPLAY_NAMES: dict[str, str] = {
+    "crack_severity": "Crack Severity",
+    "element_criticality": "Element Criticality",
+    "material_baseline": "Material Baseline",
+    "structural_system": "Structural System",
+    "site_conditions": "Site Conditions",
+    "structural_irregularities": "Structural Irregularities",
+    "stories": "Number of Stories",
+    "year_built": "Year Built",
+    "retrofit_status": "Seismic Retrofit Status",
+}
+
+#: v3 subscore lookup tables (documented conceptual priors, not calibrated).
+SITE_CLASS_SUBSCORES: dict[SiteClass, float] = {
+    SiteClass.A: 0.20,
+    SiteClass.B: 0.25,
+    SiteClass.C: 0.40,
+    SiteClass.D: 0.65,
+    SiteClass.E: 0.85,
+    # SiteClass.F requires site-specific engineering evaluation → not scored.
+}
+LIQUEFACTION_SUBSCORES: dict[LiquefactionSusceptibility, float] = {
+    LiquefactionSusceptibility.LOW: 0.20,
+    LiquefactionSusceptibility.MODERATE: 0.55,
+    LiquefactionSusceptibility.HIGH: 0.90,
+    # Unknown → not scored.
+}
+#: Ductile frame / wall / dual systems eligible for the low (0.30) ductile score.
+_DUCTILE_ELIGIBLE_SYSTEMS: frozenset[StructuralSystem] = frozenset(
+    {
+        StructuralSystem.RC_MOMENT_FRAME,
+        StructuralSystem.RC_SHEAR_WALL,
+        StructuralSystem.DUAL_SYSTEM,
+        StructuralSystem.STEEL_MOMENT_FRAME,
+        StructuralSystem.STEEL_BRACED_FRAME,
     }
-    available = {k: v for k, v in subscores.items() if k in weights}
-    avail_w = sum(weights[k] for k in available)
+)
+#: Significant irregularities (soft/weak story, major vertical discontinuity).
+_SIGNIFICANT_IRREGULARITIES: frozenset[str] = frozenset(
+    {"Soft Story", "Weak Story", "Vertical Structural Discontinuity"}
+)
+#: Minor / moderate irregularities (plan, torsional, short-column, other).
+_MINOR_IRREGULARITIES: frozenset[str] = frozenset(
+    {"Plan Irregularity", "Torsional Irregularity", "Short-Column Condition", "Other"}
+)
+
+
+def compute_sva_score(subscores: dict[str, float]) -> float:
+    """Pure weighted SVA index (0-100) from normalised v3 subscores.
+
+    Applies available-weight normalisation when a factor is missing (value is
+    ``None`` or not one of the nine v3 factors). Returns 0.0 when no factor is
+    available.
+    """
+    available = {
+        k: v
+        for k, v in subscores.items()
+        if k in SVA_V3_WEIGHTS and v is not None
+    }
+    avail_w = sum(SVA_V3_WEIGHTS[k] for k in available)
     if avail_w <= 0:
         return 0.0
-    raw = sum(available[k] * (weights[k] / avail_w) for k in available)
+    raw = sum(available[k] * SVA_V3_WEIGHTS[k] for k in available) / avail_w
     return round(100.0 * raw, 2)
 
 
@@ -340,8 +422,9 @@ def _build_recommendations(
     classification: str,
     profile: BuildingProfileResponse,
     summary: DefectSummary,
+    coverage: float = 100.0,
 ) -> list[str]:
-    """Rule-based, deterministic recommendations for the report."""
+    """Rule-based, deterministic recommendations for the report (SVA v3)."""
     recommendations: list[str] = [_BASE_RECOMMENDATIONS[classification]]
     compliance = CodeCompliance(profile.code_compliance)
     if compliance is CodeCompliance.NON_COMPLIANT:
@@ -397,6 +480,39 @@ def _build_recommendations(
             "No material segmentation data available: material consistency factor "
             "excluded from scoring (weight redistributed)."
         )
+
+    # --- SVA v3: new Building Profile factor recommendations -------------
+    if profile.structural_system is None or profile.structural_system in (
+        StructuralSystem.UNKNOWN,
+        StructuralSystem.OTHER,
+    ):
+        recommendations.append(
+            "Structural system is not documented: obtain and verify structural plans "
+            "to enable a justified structural-system score."
+        )
+    if profile.site_class is None or profile.site_class is SiteClass.UNKNOWN:
+        recommendations.append(
+            "Site class is unknown: obtain a geotechnical report; do not infer soil "
+            "conditions from the building address alone."
+        )
+    if profile.irregularity_status is None or profile.irregularity_status is IrregularityStatus.UNKNOWN:
+        recommendations.append(
+            "Structural irregularities have not been assessed: arrange a documented "
+            "inspection to confirm or rule out soft/weak story and plan irregularities."
+        )
+    if profile.retrofit_status is None or profile.retrofit_status is SeismicRetrofitStatus.UNKNOWN:
+        recommendations.append(
+            "Seismic retrofit status is undocumented: verify whether any structural "
+            "strengthening has been performed (ordinary renovations do not qualify)."
+        )
+
+    # --- SVA v3: incomplete-coverage disclosure --------------------------
+    if coverage < 100.0:
+        recommendations.append(
+            f"Assessment coverage is {coverage:.2f}%: one or more factors were "
+            "unavailable and their weight was redistributed. Missing information is "
+            "not evidence of a safe building; complete the profile for a full score."
+        )
     return recommendations
 
 
@@ -445,6 +561,102 @@ def _material_baseline_subscore(material_distribution: dict[str, float] | None) 
     return _clamp01(score)
 
 
+# ---------------------------------------------------------------------------
+# SVA v3 — subscore mapping for the four new Building Profile factors
+# ---------------------------------------------------------------------------
+def _structural_system_subscore(
+    system: StructuralSystem | None,
+    ductility: DuctilityClass | None,
+) -> float | None:
+    """Map structural system + verified ductility onto a 0-1 subscore.
+
+    Returns ``None`` (not scored) when the classification is unknown or does
+    not provide enough information for a justified score. Ductility is never
+    inferred from material, age, or exterior AI detections.
+    """
+    if system is None or system in (StructuralSystem.UNKNOWN, StructuralSystem.OTHER):
+        return None
+    if system is StructuralSystem.UNREINFORCED_MASONRY:
+        return 1.00
+    if system is StructuralSystem.REINFORCED_MASONRY:
+        return 0.60
+    if system in _DUCTILE_ELIGIBLE_SYSTEMS:
+        if ductility is DuctilityClass.VERIFIED_DUCTILE:
+            return 0.30
+        if ductility is DuctilityClass.VERIFIED_NON_DUCTILE:
+            return 0.85
+        return 0.60  # reinforced concrete / steel with undocumented ductility
+    return None
+
+
+def _site_conditions_subscore(
+    site_class: SiteClass | None,
+    liquefaction: LiquefactionSusceptibility | None,
+) -> float | None:
+    """Map site class + liquefaction onto a 0-1 subscore (conservative max).
+
+    Uses the higher of the two subscores when both are available, the single
+    available subscore otherwise, and ``None`` when neither is available. Site
+    class F and unknown values are not scored (no invented fixed score).
+    """
+    scores: list[float] = []
+    if site_class is not None and site_class in SITE_CLASS_SUBSCORES:
+        scores.append(SITE_CLASS_SUBSCORES[site_class])
+    if liquefaction is not None and liquefaction in LIQUEFACTION_SUBSCORES:
+        scores.append(LIQUEFACTION_SUBSCORES[liquefaction])
+    if not scores:
+        return None
+    return _clamp01(max(scores))
+
+
+def _irregularities_subscore(
+    status: IrregularityStatus | None,
+    irregularities: list[str] | None,
+) -> float | None:
+    """Map the irregularity assessment onto a 0-1 subscore.
+
+    Distinguishes an assessed building with no known irregularities (0.20) from
+    a building that has not been assessed (``None`` → not scored). Uses the most
+    severe verified irregularity; multiple significant irregularities → 1.00.
+    """
+    if status is IrregularityStatus.ASSESSED_NONE:
+        return 0.20
+    if status is not IrregularityStatus.IRREGULARITIES_IDENTIFIED:
+        return None  # Unknown / not assessed
+    selected = set(irregularities or [])
+    significant = [name for name in selected if name in _SIGNIFICANT_IRREGULARITIES]
+    minor = [name for name in selected if name in _MINOR_IRREGULARITIES]
+    if len(significant) >= 2:
+        return 1.00
+    if len(significant) == 1:
+        return 0.80
+    if minor:
+        return 0.45
+    # Status says identified but nothing specific was confirmed: treat as a
+    # single unspecified (minor) irregularity rather than "no irregularities".
+    return 0.45
+
+
+def _retrofit_subscore(
+    status: SeismicRetrofitStatus | None,
+    documentation: str | None,
+) -> float | None:
+    """Map documented seismic retrofit status onto a 0-1 subscore.
+
+    A comprehensive/partial retrofit only qualifies when supporting
+    documentation is present; otherwise the factor is not scored. Ordinary
+    renovations never count as a retrofit.
+    """
+    has_documentation = bool(documentation and documentation.strip())
+    if status is SeismicRetrofitStatus.COMPREHENSIVE:
+        return 0.20 if has_documentation else None
+    if status is SeismicRetrofitStatus.PARTIAL:
+        return 0.50 if has_documentation else None
+    if status is SeismicRetrofitStatus.NONE:
+        return 0.80
+    return None  # Unknown / undocumented
+
+
 def calculate_vulnerability(
     profile: BuildingProfileResponse,
     defects: DefectSummary | None,
@@ -474,55 +686,83 @@ def calculate_vulnerability(
     # Year built
     year_sub = _year_built_subscore(profile.year_built)
 
-    weights_original = {
-        "crack_severity": 0.35,
-        "element_criticality": 0.25,
-        "material_baseline": 0.15,
-        "stories": 0.15,
-        "year_built": 0.10,
-    }
-    values = {
+    # --- SVA v3: four new Building Profile factors -----------------------
+    structural_system_sub = _structural_system_subscore(
+        profile.structural_system, profile.ductility_class
+    )
+    site_conditions_sub = _site_conditions_subscore(
+        profile.site_class, profile.liquefaction_susceptibility
+    )
+    irregularities_sub = _irregularities_subscore(
+        profile.irregularity_status, profile.irregularities
+    )
+    retrofit_sub = _retrofit_subscore(
+        profile.retrofit_status, profile.retrofit_documentation
+    )
+
+    # All nine subscores (None = unavailable → weight redistributed).
+    values: dict[str, float | None] = {
         "crack_severity": crack_severity,
+        "element_criticality": element_criticality,
+        "material_baseline": material_baseline,
+        "structural_system": structural_system_sub,
+        "site_conditions": site_conditions_sub,
+        "structural_irregularities": irregularities_sub,
         "stories": stories_sub,
         "year_built": year_sub,
+        "retrofit_status": retrofit_sub,
     }
-    if element_criticality is not None:
-        values["element_criticality"] = element_criticality
-    if material_baseline is not None:
-        values["material_baseline"] = material_baseline
 
-    available_total = sum(weights_original[k] for k in values)
-    adjusted = {}
-    for k in values:
-        adjusted[k] = weights_original[k] / available_total
+    available = {k: v for k, v in values.items() if v is not None}
+    available_total = sum(SVA_V3_WEIGHTS[k] for k in available)
+    coverage = round(available_total * 100.0, 2)
 
-    contributions = []
-    for name in ["crack_severity", "element_criticality", "material_baseline", "stories", "year_built"]:
-        if name not in values:
-            continue
-        disp_name = {
-            "crack_severity": "Crack Severity",
-            "element_criticality": "Element Criticality",
-            "material_baseline": "Material Baseline",
-            "stories": "Number of Stories",
-            "year_built": "Year Built",
-        }[name]
-        contributions.append(FactorContribution(
-            name=disp_name,
-            value=round(values[name], 6),
-            weight=round(adjusted[name], 6),
-            contribution=round(values[name] * adjusted[name], 6),
-        ))
-    raw_score = sum(values[name] * adjusted[name] for name in values)
-    score = round(100.0 * raw_score, 2)
+    if available_total > 0:
+        raw_score = (
+            sum(available[k] * SVA_V3_WEIGHTS[k] for k in available) / available_total
+        )
+        score = round(100.0 * raw_score, 2)
+    else:
+        score = 0.0
     classification = classify_vulnerability(score)
+
+    contributions: list[FactorContribution] = []
+    for name in FACTOR_ORDER_V3:
+        base_weight = SVA_V3_WEIGHTS[name]
+        value = values[name]
+        if value is None:
+            contributions.append(
+                FactorContribution(
+                    name=FACTOR_DISPLAY_NAMES[name],
+                    value=None,
+                    weight=base_weight,
+                    contribution=None,
+                    available=False,
+                    normalized_weight=None,
+                )
+            )
+        else:
+            normalized = base_weight / available_total if available_total > 0 else 0.0
+            contributions.append(
+                FactorContribution(
+                    name=FACTOR_DISPLAY_NAMES[name],
+                    value=round(value, 6),
+                    weight=base_weight,
+                    contribution=round(value * normalized, 6),
+                    available=True,
+                    normalized_weight=round(normalized, 6),
+                )
+            )
+
+    recommendations = _build_recommendations(classification, profile, summary, coverage)
     return SeismicAssessmentResult(
-        scoring_version="v2",
+        scoring_version="v3",
         vulnerability_score=score,
         classification=classification,
         factors=contributions,
         defect_summary=summary,
-        recommendations=[],
+        recommendations=recommendations,
+        coverage=coverage,
     )
 
 # ---------------------------------------------------------------------------
@@ -533,17 +773,85 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    """Read *key* from a sqlite Row, returning *default* when the column is absent."""
+    if key in row.keys():
+        return row[key]
+    return default
+
+
+def _parse_irregularities(raw: Any) -> list[str]:
+    """Decode the stored irregularity checklist JSON into a list of strings."""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(item) for item in raw]
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if isinstance(parsed, list):
+        return [str(item) for item in parsed]
+    return []
+
+
 def _row_to_profile(row: Any) -> BuildingProfileResponse:
-    year_built = row["year_built"] if "year_built" in row.keys() and row["year_built"] is not None else (2025 - int(row["structure_age_years"] or 0))
+    structure_age = _row_get(row, "structure_age_years", 0.0) or 0.0
+    year_built_raw = _row_get(row, "year_built", None)
+    year_built = (
+        int(year_built_raw)
+        if year_built_raw is not None
+        else (2025 - int(structure_age))
+    )
+
+    def _enum_or_none(enum_cls: Any, value: Any) -> Any:
+        if value is None:
+            return None
+        try:
+            return enum_cls(value)
+        except ValueError:
+            return None
+
     return BuildingProfileResponse(
         id=row["id"],
         name=row["name"],
-        address=row["address"] if "address" in row.keys() else None,
+        address=_row_get(row, "address", None),
         year_built=year_built,
         num_stories=row["num_stories"],
-        notes=row["notes"],
-        ai_analysis_id=row["ai_analysis_id"],
+        notes=_row_get(row, "notes", None),
+        ai_analysis_id=_row_get(row, "ai_analysis_id", None),
         created_at=datetime.fromisoformat(row["created_at"]),
+        # Legacy response-only fields.
+        structure_age_years=float(structure_age),
+        construction_type=_row_get(row, "construction_type", "unknown") or "unknown",
+        code_compliance=_row_get(row, "code_compliance", "unknown") or "unknown",
+        # SVA v3 Building Profile factors.
+        structural_system=_enum_or_none(
+            StructuralSystem, _row_get(row, "structural_system", None)
+        ),
+        ductility_class=_enum_or_none(
+            DuctilityClass, _row_get(row, "ductility_class", None)
+        ),
+        structural_system_notes=_row_get(row, "structural_system_notes", None),
+        site_class=_enum_or_none(SiteClass, _row_get(row, "site_class", None)),
+        liquefaction_susceptibility=_enum_or_none(
+            LiquefactionSusceptibility,
+            _row_get(row, "liquefaction_susceptibility", None),
+        ),
+        site_notes=_row_get(row, "site_notes", None),
+        irregularity_status=_enum_or_none(
+            IrregularityStatus, _row_get(row, "irregularity_status", None)
+        ),
+        irregularities=_parse_irregularities(
+            _row_get(row, "irregularities_json", None)
+        ),
+        irregularity_notes=_row_get(row, "irregularity_notes", None),
+        retrofit_status=_enum_or_none(
+            SeismicRetrofitStatus, _row_get(row, "retrofit_status", None)
+        ),
+        retrofit_year=_row_get(row, "retrofit_year", None),
+        retrofit_description=_row_get(row, "retrofit_description", None),
+        retrofit_documentation=_row_get(row, "retrofit_documentation", None),
     )
 
 
@@ -555,19 +863,28 @@ def create_building_profile(
     name = payload.name.strip()
     if not name:
         raise ValueError("Building profile name must not be empty.")
+    created_at = _utc_now()
+    profile_id = uuid.uuid4().hex
+    # Legacy columns are written with neutral defaults so the INSERT satisfies
+    # NOT NULL constraints on both fresh and pre-existing databases.
+    irregularities_json = json.dumps(payload.irregularities or [])
     with get_connection(db_path) as connection:
         existing = connection.execute(
             "SELECT id FROM building_profiles WHERE name = ?", (name,)
         ).fetchone()
         if existing is not None:
             raise ProfileAlreadyExistsError(f"Building profile already exists: {name!r}")
-        profile_id = uuid.uuid4().hex
-        created_at = _utc_now()
         connection.execute(
             """
             INSERT INTO building_profiles (
-                id, name, address, year_built, num_stories, notes, ai_analysis_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                id, name, address, year_built, num_stories, notes, ai_analysis_id,
+                created_at, structure_age_years, construction_type, code_compliance,
+                structural_system, ductility_class, structural_system_notes,
+                site_class, liquefaction_susceptibility, site_notes,
+                irregularity_status, irregularities_json, irregularity_notes,
+                retrofit_status, retrofit_year, retrofit_description,
+                retrofit_documentation
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 profile_id,
@@ -578,6 +895,26 @@ def create_building_profile(
                 payload.notes,
                 payload.ai_analysis_id,
                 created_at.isoformat(),
+                0.0,
+                "unknown",
+                "unknown",
+                payload.structural_system.value if payload.structural_system else None,
+                payload.ductility_class.value if payload.ductility_class else None,
+                payload.structural_system_notes,
+                payload.site_class.value if payload.site_class else None,
+                payload.liquefaction_susceptibility.value
+                if payload.liquefaction_susceptibility
+                else None,
+                payload.site_notes,
+                payload.irregularity_status.value
+                if payload.irregularity_status
+                else None,
+                irregularities_json,
+                payload.irregularity_notes,
+                payload.retrofit_status.value if payload.retrofit_status else None,
+                payload.retrofit_year,
+                payload.retrofit_description,
+                payload.retrofit_documentation,
             ),
         )
     logger.info("Created building profile %s (%s)", profile_id, name)

@@ -38,6 +38,13 @@ from .seismic_calculator import get_assessment, get_building_profile
 
 logger = logging.getLogger("aerotwin.reports")
 
+
+def _enum_value(value: Any) -> str:
+    """Render an enum / string / None Building Profile field for the PDF table."""
+    if value is None:
+        return "-"
+    return str(getattr(value, "value", value))
+
 # ---------------------------------------------------------------------------
 # Near-duplicate filtering configuration
 # ---------------------------------------------------------------------------
@@ -1700,9 +1707,15 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
         ["Field", "Value"],
         ["Building", building.name],
         ["Age (years)", f"{building.structure_age_years:g}"],
-        ["Construction type", building.construction_type.value],
+        ["Construction type", str(building.construction_type)],
         ["Stories", str(building.num_stories)],
-        ["Code compliance", building.code_compliance.value],
+        ["Code compliance", str(building.code_compliance)],
+        ["Structural system", _enum_value(building.structural_system)],
+        ["Ductility class", _enum_value(building.ductility_class)],
+        ["Site class", _enum_value(building.site_class)],
+        ["Liquefaction", _enum_value(building.liquefaction_susceptibility)],
+        ["Irregularities", _enum_value(building.irregularity_status)],
+        ["Seismic retrofit", _enum_value(building.retrofit_status)],
         ["Notes", building.notes or "-"],
     ]
     story.append(Paragraph("Building Profile", styles["Heading2"]))
@@ -1718,14 +1731,21 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
             styles["Heading3"],
         )
     )
+    story.append(
+        Paragraph(
+            f"Scoring model: {escape(result.scoring_version)} &nbsp;|&nbsp; "
+            f"Coverage: {result.coverage:.2f}%",
+            styles["Normal"],
+        )
+    )
     factor_rows = [
         ["Factor", "Value", "Weight", "Contribution"],
         *[
             [
                 factor.name,
-                f"{factor.value:.4f}",
+                "n/a" if factor.value is None else f"{factor.value:.4f}",
                 f"{factor.weight:.4f}",
-                f"{factor.contribution:.4f}",
+                "n/a" if factor.contribution is None else f"{factor.contribution:.4f}",
             ]
             for factor in result.factors
         ],

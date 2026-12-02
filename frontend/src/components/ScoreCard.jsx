@@ -1,4 +1,10 @@
 import VulnerabilityBadge from './VulnerabilityBadge.jsx';
+import {
+  buildFactorRows,
+  formatCoverage,
+  formatFactorNumber,
+  scoringModelLabel,
+} from './svaModel.js';
 
 /**
  * ScoreCard — reusable seismic assessment result card.
@@ -6,27 +12,11 @@ import VulnerabilityBadge from './VulnerabilityBadge.jsx';
  * Renders the score, tier, weighted factor audit trail, aggregated defect
  * summary, and the rule-based recommendations produced by the backend scoring
  * engine. Handles pending / running / failed states too.
+ *
+ * The nine-factor v3 model is rendered entirely from the backend payload
+ * (`result.factors`); no score or factor value is hardcoded here. Historical
+ * v2 assessments render their original five factors unchanged.
  */
-
-const BAR_COLOURS = {
-  age: 'bg-sky-500',
-  construction: 'bg-indigo-500',
-  stories: 'bg-violet-500',
-  compliance: 'bg-fuchsia-500',
-  crack_intensity: 'bg-rose-500',
-  extent: 'bg-amber-500',
-  element_damage: 'bg-red-600',
-};
-
-const FACTOR_LABELS = {
-  age: 'Structure age',
-  construction: 'Construction type',
-  stories: 'Height (stories)',
-  compliance: 'Code compliance',
-  crack_intensity: 'Crack intensity',
-  extent: 'Crack extent',
-  element_damage: 'Element damage',
-};
 
 function Stat({ label, value, hint }) {
   return (
@@ -82,6 +72,9 @@ export default function ScoreCard({ assessment, className = '' }) {
 
   const defect = result.defect_summary;
   const elementStates = defect.element_damage_states;
+  const factorRows = buildFactorRows(result.factors);
+  const coverage = formatCoverage(result);
+  const incomplete = typeof result.coverage === 'number' && result.coverage < 100;
 
   return (
     <div
@@ -95,7 +88,7 @@ export default function ScoreCard({ assessment, className = '' }) {
             assessment {String(assessment.assessment_id || '').slice(0, 12)}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500">
-            SVA Scoring Model: {result?.scoring_version || 'legacy'}
+            SVA Scoring Model: {scoringModelLabel(result)}
           </div>
         </div>
         <VulnerabilityBadge
@@ -119,45 +112,68 @@ export default function ScoreCard({ assessment, className = '' }) {
             style={{ width: `${Math.min(Math.max(result.vulnerability_score, 0), 100)}%` }}
           />
         </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+          <span
+            className={`rounded-full px-2 py-0.5 font-medium ${
+              incomplete ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'
+            }`}
+          >
+            Assessment coverage: {coverage}
+          </span>
+          {incomplete && (
+            <span className="text-amber-700">
+              Incomplete — unavailable factors were excluded and their weight redistributed.
+            </span>
+          )}
+        </div>
       </div>
 
       <div>
-        <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
-          Weighted factors
+        <div className="mb-2 flex items-baseline justify-between">
+          <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Weighted factors
+          </div>
+          <div className="text-[11px] text-slate-400">{factorRows.length} factors</div>
         </div>
         <div className="overflow-hidden rounded-lg border border-slate-200">
           <table className="min-w-full divide-y divide-slate-100 text-xs">
             <thead className="bg-slate-50 text-slate-500">
               <tr>
                 <th className="px-3 py-2 text-left font-medium">Factor</th>
-                <th className="px-3 py-2 text-right font-medium">Value</th>
+                <th className="px-3 py-2 text-right font-medium">Subscore</th>
                 <th className="px-3 py-2 text-right font-medium">Weight</th>
                 <th className="px-3 py-2 text-right font-medium">Contribution</th>
                 <th className="w-40 px-3 py-2 text-left font-medium">Share</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {result.factors.map((factor) => (
-                <tr key={factor.name}>
+              {factorRows.map((factor) => (
+                <tr
+                  key={factor.key}
+                  className={factor.available ? '' : 'bg-slate-50 text-slate-400'}
+                >
                   <td className="px-3 py-1.5 text-slate-700">
-                    {FACTOR_LABELS[factor.name] || factor.name}
+                    {factor.name}
+                    {!factor.available && (
+                      <span className="ml-1 text-[10px] font-medium text-slate-400">
+                        (unavailable)
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono text-slate-600">
-                    {factor.value.toFixed(4)}
+                    {formatFactorNumber(factor.value)}
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono text-slate-600">
-                    {factor.weight.toFixed(4)}
+                    {formatFactorNumber(factor.weight)}
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono font-semibold text-slate-800">
-                    {factor.contribution.toFixed(4)}
+                    {formatFactorNumber(factor.contribution)}
                   </td>
                   <td className="px-3 py-1.5">
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
                       <div
-                        className={`h-full rounded-full ${
-                          BAR_COLOURS[factor.name] || 'bg-slate-400'
-                        }`}
-                        style={{ width: `${Math.min(factor.contribution * 100, 100)}%` }}
+                        className={`h-full rounded-full ${factor.colour}`}
+                        style={{ width: `${Math.min(factor.share * 100, 100)}%` }}
                       />
                     </div>
                   </td>

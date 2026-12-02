@@ -3,19 +3,97 @@ import { useEffect, useState } from 'react';
 import ScoreCard from '../components/ScoreCard.jsx';
 import api, { waitForAssessment } from '../services/api.js';
 
+// --- SVA v3 Building Profile option lists (values match the backend enums) ---
+const STRUCTURAL_SYSTEM_OPTIONS = [
+  ['rc_moment_frame', 'Reinforced Concrete Moment Frame'],
+  ['rc_shear_wall', 'Reinforced Concrete Shear Wall System'],
+  ['dual_system', 'Dual System (Frame + Shear Wall)'],
+  ['steel_moment_frame', 'Steel Moment Frame'],
+  ['steel_braced_frame', 'Steel Braced Frame'],
+  ['reinforced_masonry', 'Reinforced Masonry'],
+  ['unreinforced_masonry', 'Unreinforced Masonry Bearing Wall'],
+  ['other', 'Other'],
+  ['unknown', 'Unknown / Undocumented'],
+];
+
+const DUCTILITY_OPTIONS = [
+  ['verified_ductile', 'Verified Ductile'],
+  ['verified_non_ductile', 'Verified Non-Ductile'],
+  ['unknown', 'Unknown / Undocumented'],
+];
+
+const SITE_CLASS_OPTIONS = [
+  ['a', 'A – Hard Rock'],
+  ['b', 'B – Rock'],
+  ['c', 'C – Very Dense Soil / Soft Rock'],
+  ['d', 'D – Stiff Soil'],
+  ['e', 'E – Soft Soil'],
+  ['f', 'F – Special Soil Conditions (requires site-specific evaluation)'],
+  ['unknown', 'Unknown / Undocumented'],
+];
+
+const LIQUEFACTION_OPTIONS = [
+  ['low', 'Low'],
+  ['moderate', 'Moderate'],
+  ['high', 'High'],
+  ['unknown', 'Unknown / Undocumented'],
+];
+
+const IRREGULARITY_STATUS_OPTIONS = [
+  ['assessed_none', 'Assessed – No Known Irregularities'],
+  ['irregularities_identified', 'Irregularities Identified'],
+  ['unknown', 'Unknown / Requires Verification'],
+];
+
+const IRREGULARITY_CHECKLIST = [
+  'Soft Story',
+  'Weak Story',
+  'Vertical Structural Discontinuity',
+  'Plan Irregularity',
+  'Torsional Irregularity',
+  'Short-Column Condition',
+  'Other',
+];
+
+const RETROFIT_STATUS_OPTIONS = [
+  ['comprehensive', 'Comprehensive Seismic Retrofit'],
+  ['partial', 'Partial Seismic Retrofit'],
+  ['none', 'No Known Seismic Retrofit'],
+  ['unknown', 'Unknown / Undocumented'],
+];
+
 /**
  * Map the profile form's fields onto the backend's `BuildingProfileCreate`
- * schema (enum values, required `structure_age_years`, `num_stories`).
- * The form's `address` has no backend column, so it is preserved in `notes`.
+ * schema (enum values, required `year_built`, `num_stories`). Empty select
+ * values become `undefined` so they are omitted from the JSON payload.
  */
 function buildProfilePayload(form) {
   const year = Number(form.year_built);
+  const retrofitYear = Number(form.retrofit_year);
   return {
     name: form.name,
     address: form.address || undefined,
     year_built: Number.isFinite(year) ? year : undefined,
     num_stories: Number(form.stories) || 1,
     ai_analysis_id: form.ai_analysis_id || undefined,
+    // SVA v3 — Structural System
+    structural_system: form.structural_system || undefined,
+    ductility_class: form.ductility_class || undefined,
+    structural_system_notes: form.structural_system_notes || undefined,
+    // SVA v3 — Site Conditions
+    site_class: form.site_class || undefined,
+    liquefaction_susceptibility: form.liquefaction_susceptibility || undefined,
+    site_notes: form.site_notes || undefined,
+    // SVA v3 — Structural Irregularities
+    irregularity_status: form.irregularity_status || undefined,
+    irregularities: form.irregularities || [],
+    irregularity_notes: form.irregularity_notes || undefined,
+    // SVA v3 — Seismic Retrofit Status
+    retrofit_status: form.retrofit_status || undefined,
+    retrofit_year:
+      Number.isFinite(retrofitYear) && retrofitYear > 0 ? retrofitYear : undefined,
+    retrofit_description: form.retrofit_description || undefined,
+    retrofit_documentation: form.retrofit_documentation || undefined,
   };
 }
 
@@ -33,6 +111,23 @@ export default function AssessmentView() {
     year_built: 1985,
     stories: 12,
     ai_analysis_id: '',
+    // SVA v3 — Structural System
+    structural_system: '',
+    ductility_class: '',
+    structural_system_notes: '',
+    // SVA v3 — Site Conditions
+    site_class: '',
+    liquefaction_susceptibility: '',
+    site_notes: '',
+    // SVA v3 — Structural Irregularities
+    irregularity_status: '',
+    irregularities: [],
+    irregularity_notes: '',
+    // SVA v3 — Seismic Retrofit Status
+    retrofit_status: '',
+    retrofit_year: '',
+    retrofit_description: '',
+    retrofit_documentation: '',
   });
 
   const [busy, setBusy] = useState(false);
@@ -106,6 +201,18 @@ export default function AssessmentView() {
     } catch (err) {
       console.error(err);
     }
+  }
+
+  function toggleIrregularity(item) {
+    setProfileForm((prev) => {
+      const current = new Set(prev.irregularities || []);
+      if (current.has(item)) {
+        current.delete(item);
+      } else {
+        current.add(item);
+      }
+      return { ...prev, irregularities: Array.from(current) };
+    });
   }
 
   async function handleCreateProfile(e) {
@@ -264,6 +371,270 @@ export default function AssessmentView() {
                     />
                   </div>
                 </div>
+
+                {/* SVA v3 — Structural System */}
+                <details className="rounded-lg border border-slate-200 bg-white p-2">
+                  <summary className="cursor-pointer text-[11px] font-medium text-slate-600">
+                    Structural System
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Structural System</label>
+                      <select
+                        value={profileForm.structural_system}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, structural_system: e.target.value })
+                        }
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      >
+                        <option value="">-- Select Structural System --</option>
+                        {STRUCTURAL_SYSTEM_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">
+                        Ductility / Detailing Classification
+                      </label>
+                      <select
+                        value={profileForm.ductility_class}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, ductility_class: e.target.value })
+                        }
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      >
+                        <option value="">-- Select Ductility --</option>
+                        {DUCTILITY_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="mt-0.5 text-[10px] text-slate-400">
+                        Ductility is never inferred from material, age, or exterior AI detections.
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">
+                        Supporting Documentation / Structural Plans
+                      </label>
+                      <input
+                        type="text"
+                        value={profileForm.structural_system_notes}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            structural_system_notes: e.target.value,
+                          })
+                        }
+                        placeholder="e.g. Structural drawings dated 1985, ref A-201"
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                </details>
+
+                {/* SVA v3 — Site Conditions */}
+                <details className="rounded-lg border border-slate-200 bg-white p-2">
+                  <summary className="cursor-pointer text-[11px] font-medium text-slate-600">
+                    Site Conditions
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Site Class</label>
+                      <select
+                        value={profileForm.site_class}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, site_class: e.target.value })
+                        }
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      >
+                        <option value="">-- Select Site Class --</option>
+                        {SITE_CLASS_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="mt-0.5 text-[10px] text-slate-400">
+                        Site class is not guessed from the building address. Class F requires
+                        site-specific engineering evaluation.
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">
+                        Liquefaction Susceptibility
+                      </label>
+                      <select
+                        value={profileForm.liquefaction_susceptibility}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            liquefaction_susceptibility: e.target.value,
+                          })
+                        }
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      >
+                        <option value="">-- Select Liquefaction Susceptibility --</option>
+                        {LIQUEFACTION_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">
+                        Supporting Information / Geotechnical Report
+                      </label>
+                      <input
+                        type="text"
+                        value={profileForm.site_notes}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, site_notes: e.target.value })
+                        }
+                        placeholder="e.g. Geotechnical report GT-2021-04"
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                </details>
+
+                {/* SVA v3 — Structural Irregularities */}
+                <details className="rounded-lg border border-slate-200 bg-white p-2">
+                  <summary className="cursor-pointer text-[11px] font-medium text-slate-600">
+                    Structural Irregularities
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Assessment Status</label>
+                      <select
+                        value={profileForm.irregularity_status}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, irregularity_status: e.target.value })
+                        }
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      >
+                        <option value="">-- Select Assessment Status --</option>
+                        {IRREGULARITY_STATUS_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">
+                        Irregularities (user-confirmed; not inferred from AI detections)
+                      </label>
+                      <div className="mt-1 grid grid-cols-2 gap-1">
+                        {IRREGULARITY_CHECKLIST.map((item) => (
+                          <label key={item} className="flex items-center gap-1 text-[11px] text-slate-600">
+                            <input
+                              type="checkbox"
+                              checked={(profileForm.irregularities || []).includes(item)}
+                              onChange={() => toggleIrregularity(item)}
+                              className="h-3 w-3 rounded border-slate-300"
+                            />
+                            {item}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Notes</label>
+                      <input
+                        type="text"
+                        value={profileForm.irregularity_notes}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, irregularity_notes: e.target.value })
+                        }
+                        placeholder="Optional notes"
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                </details>
+
+                {/* SVA v3 — Seismic Retrofit Status */}
+                <details className="rounded-lg border border-slate-200 bg-white p-2">
+                  <summary className="cursor-pointer text-[11px] font-medium text-slate-600">
+                    Seismic Retrofit Status
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <div>
+                      <label className="block text-[11px] text-slate-500">Retrofit Status</label>
+                      <select
+                        value={profileForm.retrofit_status}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, retrofit_status: e.target.value })
+                        }
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      >
+                        <option value="">-- Select Retrofit Status --</option>
+                        {RETROFIT_STATUS_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="mt-0.5 text-[10px] text-slate-400">
+                        Only documented structural strengthening qualifies. Renovations,
+                        repainting, or architectural improvements do not count.
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] text-slate-500">
+                          Year of Last Retrofit
+                        </label>
+                        <input
+                          type="number"
+                          value={profileForm.retrofit_year}
+                          onChange={(e) =>
+                            setProfileForm({ ...profileForm, retrofit_year: e.target.value })
+                          }
+                          placeholder="Optional"
+                          className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-500">
+                          Supporting Documentation
+                        </label>
+                        <input
+                          type="text"
+                          value={profileForm.retrofit_documentation}
+                          onChange={(e) =>
+                            setProfileForm({
+                              ...profileForm,
+                              retrofit_documentation: e.target.value,
+                            })
+                          }
+                          placeholder="Required for retrofit to count"
+                          className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500">
+                        Retrofit Description
+                      </label>
+                      <input
+                        type="text"
+                        value={profileForm.retrofit_description}
+                        onChange={(e) =>
+                          setProfileForm({ ...profileForm, retrofit_description: e.target.value })
+                        }
+                        placeholder="Optional"
+                        className="w-full rounded border border-slate-300 p-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                </details>
 
                 {/* Select Saved AI Analysis */}
                 <div>

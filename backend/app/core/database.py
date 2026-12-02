@@ -84,16 +84,36 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_processing_jobs_video ON processing_jobs (video_filename)",
     "CREATE INDEX IF NOT EXISTS idx_defect_metrics_job ON frame_defect_metrics (job_id)",
     # --- Phase 4: structural assessment & reports -------------------------
+    # SVA v3: legacy columns (structure_age_years / construction_type /
+    # code_compliance) keep DEFAULTs so the current INSERT (which omits them)
+    # succeeds on both fresh and pre-existing databases. New v3 Building Profile
+    # columns are additive and nullable.
     """
     CREATE TABLE IF NOT EXISTS building_profiles (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
-        structure_age_years REAL NOT NULL,
-        construction_type TEXT NOT NULL,
-        num_stories INTEGER NOT NULL,
-        code_compliance TEXT NOT NULL,
+        structure_age_years REAL NOT NULL DEFAULT 0,
+        construction_type TEXT NOT NULL DEFAULT 'unknown',
+        num_stories INTEGER NOT NULL DEFAULT 1,
+        code_compliance TEXT NOT NULL DEFAULT 'unknown',
         notes TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        ai_analysis_id TEXT,
+        address TEXT,
+        year_built INTEGER,
+        structural_system TEXT,
+        ductility_class TEXT,
+        structural_system_notes TEXT,
+        site_class TEXT,
+        liquefaction_susceptibility TEXT,
+        site_notes TEXT,
+        irregularity_status TEXT,
+        irregularities_json TEXT,
+        irregularity_notes TEXT,
+        retrofit_status TEXT,
+        retrofit_year INTEGER,
+        retrofit_description TEXT,
+        retrofit_documentation TEXT
     )
     """,
     """
@@ -247,6 +267,72 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
         "building_profiles",
         "year_built",
         "ALTER TABLE building_profiles ADD COLUMN year_built INTEGER",
+    ),
+    # --- SVA v3: four new Building Profile factor groups ------------------
+    (
+        "building_profiles",
+        "structural_system",
+        "ALTER TABLE building_profiles ADD COLUMN structural_system TEXT",
+    ),
+    (
+        "building_profiles",
+        "ductility_class",
+        "ALTER TABLE building_profiles ADD COLUMN ductility_class TEXT",
+    ),
+    (
+        "building_profiles",
+        "structural_system_notes",
+        "ALTER TABLE building_profiles ADD COLUMN structural_system_notes TEXT",
+    ),
+    (
+        "building_profiles",
+        "site_class",
+        "ALTER TABLE building_profiles ADD COLUMN site_class TEXT",
+    ),
+    (
+        "building_profiles",
+        "liquefaction_susceptibility",
+        "ALTER TABLE building_profiles ADD COLUMN liquefaction_susceptibility TEXT",
+    ),
+    (
+        "building_profiles",
+        "site_notes",
+        "ALTER TABLE building_profiles ADD COLUMN site_notes TEXT",
+    ),
+    (
+        "building_profiles",
+        "irregularity_status",
+        "ALTER TABLE building_profiles ADD COLUMN irregularity_status TEXT",
+    ),
+    (
+        "building_profiles",
+        "irregularities_json",
+        "ALTER TABLE building_profiles ADD COLUMN irregularities_json TEXT",
+    ),
+    (
+        "building_profiles",
+        "irregularity_notes",
+        "ALTER TABLE building_profiles ADD COLUMN irregularity_notes TEXT",
+    ),
+    (
+        "building_profiles",
+        "retrofit_status",
+        "ALTER TABLE building_profiles ADD COLUMN retrofit_status TEXT",
+    ),
+    (
+        "building_profiles",
+        "retrofit_year",
+        "ALTER TABLE building_profiles ADD COLUMN retrofit_year INTEGER",
+    ),
+    (
+        "building_profiles",
+        "retrofit_description",
+        "ALTER TABLE building_profiles ADD COLUMN retrofit_description TEXT",
+    ),
+    (
+        "building_profiles",
+        "retrofit_documentation",
+        "ALTER TABLE building_profiles ADD COLUMN retrofit_documentation TEXT",
     ),
 )
 

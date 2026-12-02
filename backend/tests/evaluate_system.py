@@ -161,9 +161,13 @@ from app.models.structural_element_detector import (  # noqa: E402
 )
 from app.schemas.assessment import (  # noqa: E402
     BuildingProfileCreate,
-    CodeCompliance,
-    ConstructionType,
+    DuctilityClass,
+    IrregularityStatus,
+    LiquefactionSusceptibility,
     SeismicCalculationRequest,
+    SeismicRetrofitStatus,
+    SiteClass,
+    StructuralSystem,
 )
 from app.schemas.defect_registry import AggregationRequest  # noqa: E402
 from app.schemas.processing import (  # noqa: E402
@@ -614,11 +618,16 @@ def _run_assessment_and_report() -> None:
     profile = create_building_profile(
         BuildingProfileCreate(
             name=f"Synthetic Evaluation Tower {RUN_STAMP}",
-            structure_age_years=25.0,
-            construction_type=ConstructionType.RC_FRAME,
+            year_built=2000,
             num_stories=6,
-            code_compliance=CodeCompliance.PARTIALLY_COMPLIANT,
             notes="Phase 7 automated end-to-end evaluation (synthetic data).",
+            structural_system=StructuralSystem.RC_MOMENT_FRAME,
+            ductility_class=DuctilityClass.UNKNOWN,
+            site_class=SiteClass.D,
+            liquefaction_susceptibility=LiquefactionSusceptibility.MODERATE,
+            irregularity_status=IrregularityStatus.ASSESSED_NONE,
+            irregularities=[],
+            retrofit_status=SeismicRetrofitStatus.NONE,
         )
     )
     assessment_params = SeismicCalculationRequest(
