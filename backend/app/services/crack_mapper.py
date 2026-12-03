@@ -142,7 +142,8 @@ def render_material_overlay(frame_bgr: np.ndarray, material_mask: np.ndarray, al
     from ..models.material_segmenter import DMS46_TAXONOMY_IDS, DMS46_TO_LOCAL, DMS46_CLASS_COLOURS
     
     # Build a lookup table: model class index (0-45) -> BGR color
-    # Only assign colors to classes that map to a non-background local class
+    # Only assign colors to classes that map to a non-background local class.
+    # The mask contains model class indices (0-45), so we index the LUT by model_class_idx.
     lut_bgr = [None] * 46  # One entry per model class index (0-45)
     
     for model_class_idx in range(46):

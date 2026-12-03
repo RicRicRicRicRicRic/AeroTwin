@@ -348,13 +348,20 @@ class MaterialSegmenter:
         dms46_mask = self.predict(image_bgr)
         local_mask = np.zeros_like(dms46_mask, dtype=np.int64)
 
+        # Build LUT indexed by model class index (0-45), not taxonomy ID.
+        # dms46_mask contains model class indices, so we must map
+        # model_class_idx -> taxonomy_id -> local_id.
         lut = np.zeros(46, dtype=np.int64)
-        for dms46_id, local_id in DMS46_TO_LOCAL.items():
-            lut[dms46_id] = local_id
-        unmapped = set(range(46)) - set(DMS46_TO_LOCAL.keys())
+        for model_class_idx, taxonomy_id in enumerate(DMS46_TAXONOMY_IDS):
+            lut[model_class_idx] = DMS46_TO_LOCAL.get(taxonomy_id, 0)
+        unmapped = set(range(46)) - {
+            model_class_idx
+            for model_class_idx, taxonomy_id in enumerate(DMS46_TAXONOMY_IDS)
+            if DMS46_TO_LOCAL.get(taxonomy_id, 0) > 0
+        }
         if unmapped:
             logger.warning(
-                "DMS46 class IDs not in aggregation mapping (→ background): %s",
+                "DMS46 class IDs not in aggregation mapping (-> background): %s",
                 sorted(unmapped),
             )
         local_mask = lut[dms46_mask]

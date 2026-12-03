@@ -33,3 +33,4 @@ Thumbs.db
 backend/app/models/weights/crack_model.pt
 backend/app/models/weights/element_model.pt
 backend/app/models/weights/material_model.pt
+

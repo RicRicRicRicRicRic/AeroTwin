@@ -88,6 +88,22 @@ TIME_WINDOW_BY_CATEGORY: dict[str, float] = {
     "material": MATERIAL_TIME_WINDOW_SECONDS,
 }
 
+# ---------------------------------------------------------------------------
+# Evidence group configuration (for vertical layout report)
+# ---------------------------------------------------------------------------
+#: Maximum number of evidence groups to include in the report
+MAX_EVIDENCE_GROUPS: int = 12
+#: Maximum number of additional crack detection pages
+MAX_ADDITIONAL_CRACK_PAGES: int = 3
+#: SSIM threshold for grouping similar original frames (for representative selection)
+GROUPING_SSIM_THRESHOLD: float = 0.85
+#: Minimum crack pixel count to consider a frame as "important crack evidence"
+IMPORTANT_CRACK_PIXEL_THRESHOLD: int = 500
+#: Image width for evidence groups in PDF (mm) - reduced to fit 3 images on one page
+EVIDENCE_GROUP_IMAGE_WIDTH_MM: float = 95.0
+#: Image width for additional crack pages in PDF (mm)
+ADDITIONAL_CRACK_IMAGE_WIDTH_MM: float = 150.0
+
 
 @dataclass
 class Detection:
@@ -130,6 +146,50 @@ class EvidenceCandidate:
     exclude_reason: str | None = None
     group_id: int | None = None
     is_representative: bool = False
+
+
+@dataclass
+class EvidenceGroup:
+    """A group of three AI model outputs from the same original frame."""
+
+    frame_index: int
+    timestamp_seconds: float
+    crack_candidate: EvidenceCandidate | None = None
+    material_candidate: EvidenceCandidate | None = None
+    element_candidate: EvidenceCandidate | None = None
+    original_path: Path | None = None
+    group_similarity_key: str = ""  # For deduplication across groups
+    is_representative: bool = False
+    selection_score: float = 0.0
+    # Source frame indices for supplemental (nearest-frame) outputs
+    material_source_frame: int | None = None
+    element_source_frame: int | None = None
+
+    def __hash__(self):
+        return hash(self.frame_index)
+
+    def __eq__(self, other):
+        if isinstance(other, EvidenceGroup):
+            return self.frame_index == other.frame_index
+        return False
+
+    def has_any_detection(self) -> bool:
+        """Check if any model in this group has valid detections."""
+        for cand in (self.crack_candidate, self.material_candidate, self.element_candidate):
+            if cand is not None and cand.valid and cand.num_detections > 0:
+                return True
+        return False
+
+    def get_categories_with_detections(self) -> list[str]:
+        """Return list of category names that have valid detections."""
+        categories = []
+        if self.crack_candidate and self.crack_candidate.valid and self.crack_candidate.num_detections > 0:
+            categories.append("crack")
+        if self.material_candidate and self.material_candidate.valid and self.material_candidate.num_detections > 0:
+            categories.append("material")
+        if self.element_candidate and self.element_candidate.valid and self.element_candidate.num_detections > 0:
+            categories.append("element")
+        return categories
 
 
 class ReportGenerationError(Exception):
@@ -738,6 +798,16 @@ def _load_crack_metrics(category_dir: Path) -> dict[int, dict[str, Any]]:
     return by_frame
 
 
+def _load_material_metrics(category_dir: Path) -> dict[int, dict[str, Any]]:
+    """Load per-frame material segmentation metadata from job's metrics_json in database.
+
+    The material segmentation job stores per-frame material distributions in the
+    job record's metrics_json field. We need to fetch this from the database.
+    """
+    # This will be populated by the caller if available
+    return {}
+
+
 def _observations_match(
     a: EvidenceCandidate,
     b: EvidenceCandidate,
@@ -834,6 +904,7 @@ def _build_candidates(
     source_video_filename: str | None,
     ai_analysis_id: str | None,
     db_path: Path | None,
+    material_metrics: dict[int, dict[str, Any]] | None = None,
 ) -> list[EvidenceCandidate]:
     """Build per-frame evidence candidates for one category with detection metadata.
 
@@ -908,6 +979,16 @@ def _build_candidates(
             # valid evidence and let visual/temporal dedup remove repetition.
             valid = True
             num_detections = 1
+            # Load material classes from metrics if available
+            # Frame IDs in material_metrics are zero-padded 6-digit strings (e.g., '000060')
+            frame_id_str = f"{frame_id:06d}"
+            if material_metrics and frame_id_str in material_metrics:
+                frame_dist = material_metrics[frame_id_str]
+                # frame_dist is a dict of material_name -> percentage
+                for mat_name, pct in frame_dist.items():
+                    if pct > 0:  # Include any detected material class
+                        classes.append(mat_name)
+                        confidences.append(1.0)  # No confidence for material segmentation
 
         # Original frame reference (for sharpness + visual comparison).
         original_path = None
@@ -1026,6 +1107,7 @@ def select_evidence_candidates(
     ai_analysis_id: str | None = None,
     db_path: Path | None = None,
     assessment: Any | None = None,
+    material_metrics: dict[int, dict[str, Any]] | None = None,
 ) -> list[EvidenceCandidate]:
     """Select evidence candidates for a category with full dedup metadata.
 
@@ -1041,11 +1123,737 @@ def select_evidence_candidates(
         source_video_filename,
         ai_analysis_id,
         db_path,
+        material_metrics=material_metrics,
     )
     if not candidates:
         return []
     fps_value = fps if fps else 30.0
     return _select_category_evidence(candidates, category, fps_value)
+
+
+# ---------------------------------------------------------------------------
+# Evidence Group Building and Selection (for vertical layout report)
+# ---------------------------------------------------------------------------
+def _find_nearest_with_detections(
+    candidates: list[EvidenceCandidate],
+    target_frame_index: int,
+    target_timestamp: float,
+    fps: float,
+) -> EvidenceCandidate | None:
+    """Find the nearest candidate that has actual detections.
+
+    Uses absolute timestamp difference as primary distance measure,
+    frame-number difference as secondary criterion.
+    """
+    # Filter to candidates with actual detections
+    with_detections = [c for c in candidates if c.valid and c.num_detections > 0]
+    if not with_detections:
+        return None
+
+    # Sort by (timestamp_diff, frame_diff)
+    def distance(c: EvidenceCandidate) -> tuple[float, int]:
+        ts_diff = abs(c.timestamp_seconds - target_timestamp)
+        frame_diff = abs(c.frame_index - target_frame_index)
+        return (ts_diff, frame_diff)
+
+    return min(with_detections, key=distance)
+
+
+def _build_evidence_groups(
+    crack_candidates: list[EvidenceCandidate],
+    material_candidates: list[EvidenceCandidate],
+    element_candidates: list[EvidenceCandidate],
+    fps: float = 30.0,
+) -> list[EvidenceGroup]:
+    """Build evidence groups anchored on crack-positive frames.
+
+    For each qualifying crack-positive frame:
+    1. Retrieve its Crack Detection output.
+    2. Attempt to retrieve Material Segmentation from the same frame.
+       If no detections, search for the nearest material-positive frame.
+    3. Independently attempt to retrieve Structural Element Detection from the same frame.
+       If no detections, search for the nearest element-positive frame.
+    """
+    # Index candidates by frame_index for O(1) lookup
+    crack_by_frame = {c.frame_index: c for c in crack_candidates if c.valid}
+
+    groups: list[EvidenceGroup] = []
+    for frame_idx in sorted(crack_by_frame.keys()):
+        crack_cand = crack_by_frame.get(frame_idx)
+
+        # CRITICAL: Only create evidence group if crack detection is valid
+        if crack_cand is None or not crack_cand.valid or crack_cand.num_detections <= 0:
+            continue
+
+        timestamp = crack_cand.timestamp_seconds
+        original_path = crack_cand.original_path
+
+        # --- Material Segmentation: try same frame first, then nearest ---
+        material_cand = None
+        material_source_frame = None
+        for mc in material_candidates:
+            if mc.frame_index == frame_idx and mc.valid and mc.num_detections > 0:
+                material_cand = mc
+                material_source_frame = frame_idx
+                break
+        if material_cand is None:
+            # Search for nearest material-positive frame
+            nearest_mat = _find_nearest_with_detections(
+                material_candidates, frame_idx, timestamp, fps
+            )
+            if nearest_mat is not None:
+                material_cand = nearest_mat
+                material_source_frame = nearest_mat.frame_index
+
+        # --- Structural Element Detection: try same frame first, then nearest ---
+        element_cand = None
+        element_source_frame = None
+        for ec in element_candidates:
+            if ec.frame_index == frame_idx and ec.valid and ec.num_detections > 0:
+                element_cand = ec
+                element_source_frame = frame_idx
+                break
+        if element_cand is None:
+            # Search for nearest element-positive frame
+            nearest_elem = _find_nearest_with_detections(
+                element_candidates, frame_idx, timestamp, fps
+            )
+            if nearest_elem is not None:
+                element_cand = nearest_elem
+                element_source_frame = nearest_elem.frame_index
+
+        # Generate similarity key from original frame for cross-group deduplication
+        similarity_key = ""
+        if original_path and original_path.is_file():
+            similarity_key = original_path.stem
+
+        group = EvidenceGroup(
+            frame_index=frame_idx,
+            timestamp_seconds=timestamp,
+            crack_candidate=crack_cand,
+            material_candidate=material_cand,
+            element_candidate=element_cand,
+            original_path=original_path,
+            group_similarity_key=similarity_key,
+            material_source_frame=material_source_frame,
+            element_source_frame=element_source_frame,
+        )
+        groups.append(group)
+
+    return groups
+
+
+def _compute_evidence_group_score(group: EvidenceGroup) -> float:
+    """Compute a quality score for an evidence group for representative selection.
+
+    Scores based on:
+    - Number of models with detections (more is better)
+    - Crack metrics (pixel count, length, components)
+    - Element detection count and confidence
+    - Material class diversity
+    - Frame sharpness
+    """
+    score = 0.0
+
+    # Base score for each model with detections
+    if group.crack_candidate and group.crack_candidate.num_detections > 0:
+        score += 2.0
+        # Add crack-specific quality metrics if available
+        # These would come from metrics.json, but we can use num_detections as proxy
+        score += min(1.0, group.crack_candidate.num_detections / 5.0)
+
+    if group.material_candidate and group.material_candidate.num_detections > 0:
+        score += 1.5
+        # Material class diversity
+        num_classes = len(set(group.material_candidate.classes))
+        score += min(1.0, num_classes / 6.0)
+
+    if group.element_candidate and group.element_candidate.num_detections > 0:
+        score += 1.5
+        # Element detection count and confidence
+        score += min(1.0, group.element_candidate.num_detections / 5.0)
+        if group.element_candidate.confidences:
+            avg_conf = sum(group.element_candidate.confidences) / len(group.element_candidate.confidences)
+            score += avg_conf * 0.5
+
+    # Sharpness bonus
+    if group.original_path and group.original_path.is_file():
+        sharpness = _laplacian_sharpness(group.original_path)
+        score += min(1.0, sharpness / 500.0)
+
+    return score
+
+
+def _group_evidence_groups_by_similarity(
+    groups: list[EvidenceGroup],
+    ssim_threshold: float = GROUPING_SSIM_THRESHOLD,
+) -> list[list[EvidenceGroup]]:
+    """Group evidence groups by visual similarity of their original frames.
+
+    Returns a list of clusters, where each cluster contains visually similar groups.
+    """
+    if not groups:
+        return []
+
+    # Load original images for comparison
+    image_cache: dict[str, np.ndarray] = {}
+    valid_groups = []
+    for group in groups:
+        if group.original_path and group.original_path.is_file():
+            img = cv2.imread(str(group.original_path), cv2.IMREAD_COLOR)
+            if img is not None:
+                image_cache[str(group.original_path)] = img
+                valid_groups.append(group)
+
+    if len(valid_groups) <= 1:
+        return [valid_groups] if valid_groups else []
+
+    # Hierarchical clustering by visual similarity
+    clusters: list[list[EvidenceGroup]] = []
+    assigned_indices = set()
+
+    for i, group_a in enumerate(valid_groups):
+        if group_a.frame_index in assigned_indices:
+            continue
+
+        cluster = [group_a]
+        assigned_indices.add(group_a.frame_index)
+        img_a = image_cache.get(str(group_a.original_path))
+        if img_a is None:
+            clusters.append(cluster)
+            continue
+
+        for group_b in valid_groups[i + 1:]:
+            if group_b.frame_index in assigned_indices:
+                continue
+            img_b = image_cache.get(str(group_b.original_path))
+            if img_b is None:
+                continue
+
+            ssim = _compute_ssim(img_a, img_b)
+            if ssim >= ssim_threshold:
+                cluster.append(group_b)
+                assigned_indices.add(group_b.frame_index)
+
+        clusters.append(cluster)
+
+    # Add any unassigned groups as singletons
+    for group in valid_groups:
+        if group.frame_index not in assigned_indices:
+            clusters.append([group])
+
+    return clusters
+
+
+def _select_representative_groups(
+    groups: list[EvidenceGroup],
+    max_groups: int = MAX_EVIDENCE_GROUPS,
+) -> list[EvidenceGroup]:
+    """Select representative evidence groups using visual clustering and quality scoring.
+
+    1. Group by visual similarity of original frames
+    2. Pick best representative from each cluster
+    3. Sort by quality score and take top max_groups
+    """
+    if not groups:
+        return []
+
+    # Cluster by visual similarity
+    clusters = _group_evidence_groups_by_similarity(groups)
+
+    # Pick best representative from each cluster
+    representatives = []
+    for cluster in clusters:
+        if not cluster:
+            continue
+        best = max(cluster, key=_compute_evidence_group_score)
+        best.is_representative = True
+        best.selection_score = _compute_evidence_group_score(best)
+        representatives.append(best)
+
+    # Sort by score descending and limit
+    representatives.sort(key=lambda g: g.selection_score, reverse=True)
+    selected = representatives[:max_groups]
+
+    # Mark selected groups
+    for g in selected:
+        g.is_representative = True
+
+    return selected
+
+
+def _select_additional_crack_evidence(
+    crack_candidates: list[EvidenceCandidate],
+    material_candidates: list[EvidenceCandidate],
+    element_candidates: list[EvidenceCandidate],
+    crack_metrics: dict[int, dict[str, Any]] | None = None,
+    max_pages: int = MAX_ADDITIONAL_CRACK_PAGES,
+    fps: float = 30.0,
+) -> list[EvidenceGroup]:
+    """Select additional crack-focused evidence groups for dedicated pages.
+
+    Prioritizes frames with significant crack detections (high pixel count, length, components).
+    Uses nearest-frame fallback for material and structural detections.
+    """
+    crack_groups = []
+    for crack_cand in crack_candidates:
+        if not crack_cand.valid or crack_cand.num_detections == 0:
+            continue
+
+        frame_idx = crack_cand.frame_index
+        timestamp = crack_cand.timestamp_seconds
+
+        # Material: try same frame, then nearest with detections
+        material_cand = None
+        material_source_frame = None
+        for mc in material_candidates:
+            if mc.frame_index == frame_idx and mc.valid and mc.num_detections > 0:
+                material_cand = mc
+                material_source_frame = frame_idx
+                break
+        if material_cand is None:
+            nearest_mat = _find_nearest_with_detections(
+                material_candidates, frame_idx, timestamp, fps
+            )
+            if nearest_mat is not None:
+                material_cand = nearest_mat
+                material_source_frame = nearest_mat.frame_index
+
+        # Element: try same frame, then nearest with detections
+        element_cand = None
+        element_source_frame = None
+        for ec in element_candidates:
+            if ec.frame_index == frame_idx and ec.valid and ec.num_detections > 0:
+                element_cand = ec
+                element_source_frame = frame_idx
+                break
+        if element_cand is None:
+            nearest_elem = _find_nearest_with_detections(
+                element_candidates, frame_idx, timestamp, fps
+            )
+            if nearest_elem is not None:
+                element_cand = nearest_elem
+                element_source_frame = nearest_elem.frame_index
+
+        group = EvidenceGroup(
+            frame_index=frame_idx,
+            timestamp_seconds=timestamp,
+            crack_candidate=crack_cand,
+            material_candidate=material_cand,
+            element_candidate=element_cand,
+            original_path=crack_cand.original_path,
+            material_source_frame=material_source_frame,
+            element_source_frame=element_source_frame,
+        )
+        crack_groups.append(group)
+
+    if not crack_groups:
+        return []
+
+    # Score crack groups by crack significance using actual metrics
+    def crack_significance_score(group: EvidenceGroup) -> float:
+        if not group.crack_candidate or not crack_metrics:
+            return 0.0
+        frame_metrics = crack_metrics.get(group.frame_index)
+        if not frame_metrics:
+            return 0.0
+        
+        # Use actual crack metrics for scoring
+        pixel_count = float(frame_metrics.get("crack_pixel_count", 0) or 0)
+        crack_length = float(frame_metrics.get("crack_length_px", 0) or 0)
+        component_count = float(frame_metrics.get("component_count", 0) or 0)
+        area_ratio = float(frame_metrics.get("crack_area_ratio", 0) or 0)
+        
+        # Weighted score based on crack significance
+        pixel_score = min(1.0, math.log1p(pixel_count) / math.log1p(10000))
+        length_score = min(1.0, crack_length / 1000.0)
+        component_score = min(1.0, component_count / 5.0)
+        area_score = min(1.0, area_ratio / 5.0)
+        
+        score = (
+            0.40 * pixel_score
+            + 0.35 * length_score
+            + 0.15 * component_score
+            + 0.10 * area_score
+        )
+        
+        # Sharpness bonus
+        if group.original_path and group.original_path.is_file():
+            sharpness = _laplacian_sharpness(group.original_path)
+            score += min(0.5, sharpness / 500.0)
+        
+        return score
+
+    crack_groups.sort(key=crack_significance_score, reverse=True)
+    return crack_groups[:max_pages]
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Legend Generation
+# ---------------------------------------------------------------------------
+def _generate_material_legend(
+    material_candidate: EvidenceCandidate | None,
+    max_classes: int = 20,
+) -> list[tuple[str, tuple[int, int, int]]]:
+    """Generate legend entries for material segmentation.
+
+    Returns list of (class_name, color_bgr) for ALL classes actually detected.
+    Colors match the segmentation overlay exactly by using the same
+    DMS46 model class index that render_material_overlay uses.
+    """
+    if not material_candidate or not material_candidate.classes:
+        return []
+
+    # Import DMS46 mappings
+    try:
+        from ..models.material_segmenter import (
+            DMS46_TAXONOMY_IDS,
+            DMS46_TO_LOCAL,
+            DMS46_CLASS_COLOURS,
+            MATERIAL_CLASSES,
+        )
+    except ImportError:
+        return []
+
+    # Build a lookup from material name (any case) to local class index.
+    # material_candidate.classes may contain names like "concrete" (from
+    # MATERIAL_CLASSES) or "Concrete" (from _LOCAL_TO_DMS46_DISPLAY).
+    name_to_local = {}
+    for local_idx, name in enumerate(MATERIAL_CLASSES):
+        if local_idx > 0:
+            name_to_local[name.lower()] = local_idx
+
+    # Build legend entries using the SAME color lookup as render_material_overlay:
+    # DMS46_CLASS_COLOURS[model_class_idx] where model_class_idx is 0-45.
+    legend_entries = []
+    seen_classes = set()
+
+    for class_name in material_candidate.classes:
+        if class_name in seen_classes:
+            continue
+        seen_classes.add(class_name)
+
+        local_idx = name_to_local.get(class_name.lower())
+        if local_idx is None:
+            continue
+
+        # Find the DMS46 model class indices that map to this local class.
+        for model_class_idx, taxonomy_id in enumerate(DMS46_TAXONOMY_IDS):
+            if DMS46_TO_LOCAL.get(taxonomy_id, 0) == local_idx:
+                if model_class_idx < len(DMS46_CLASS_COLOURS):
+                    rgb_color = DMS46_CLASS_COLOURS[model_class_idx]
+                    bgr_color = (rgb_color[2], rgb_color[1], rgb_color[0])
+                    # Use the display name from MATERIAL_CLASSES
+                    display_name = MATERIAL_CLASSES[local_idx]
+                    legend_entries.append((display_name, bgr_color))
+                break
+
+    return legend_entries[:max_classes]
+
+
+def _generate_element_legend(
+    element_candidate: EvidenceCandidate | None,
+) -> list[tuple[str, tuple[int, int, int], int]]:
+    """Generate legend entries for structural element detection.
+
+    Returns list of (class_name, color_bgr, instance_count) for classes actually detected.
+    """
+    if not element_candidate or not element_candidate.classes:
+        return []
+
+    # Element class colors (BGR) - matching render_element_overlay
+    element_colors_bgr = {
+        "window": (255, 0, 0),
+        "door": (0, 255, 0),
+        "column": (0, 0, 255),
+        "wall": (255, 255, 0),
+        "beam": (255, 0, 255),
+    }
+
+    # Group by class to calculate instance count
+    class_counts: dict[str, int] = {}
+    for class_name in element_candidate.classes:
+        class_counts[class_name] = class_counts.get(class_name, 0) + 1
+
+    legend_entries = []
+    for class_name in sorted(class_counts.keys()):
+        if class_name in element_colors_bgr:
+            instance_count = class_counts[class_name]
+            legend_entries.append((class_name, element_colors_bgr[class_name], instance_count))
+
+    return legend_entries
+
+
+# ---------------------------------------------------------------------------
+# PDF Rendering Helpers for Vertical Evidence Layout
+# ---------------------------------------------------------------------------
+def _create_legend_table(
+    legend_entries: Any,
+    title: str,
+    col_width_mm: float = 95.0,
+) -> Any:
+    """Create a reportlab table for a legend.
+
+    legend_entries can be:
+    - list of (class_name, color_bgr) for material legends
+    - list of (class_name, color_bgr, instance_count) for structural legends
+    """
+    from reportlab.lib import colors
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Table, TableStyle, Paragraph
+    from reportlab.lib.styles import getSampleStyleSheet
+
+    styles = getSampleStyleSheet()
+    style_n = styles["Normal"]
+    style_n.fontSize = 7
+    style_n.leading = 9
+
+    if not legend_entries:
+        # Always return a table (never disappear) — show title + empty-state row
+        data = [
+            [Paragraph(f"<b>{title}</b>", style_n), ""],
+            [Paragraph("", style_n), Paragraph("<i>No material classes detected in this frame</i>", style_n)],
+        ]
+        table = Table(data, colWidths=[col_width_mm * 0.15 * mm, col_width_mm * 0.85 * mm])
+        table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("SPAN", (0, 0), (1, 0)),
+                ("BACKGROUND", (0, 0), (1, 0), colors.HexColor("#f0f0f0")),
+            ])
+        )
+        return table
+
+    # Determine if entries have instance count (3-tuple) or not (2-tuple)
+    has_count = len(legend_entries[0]) >= 3 if legend_entries else False
+
+    if has_count:
+        # Structural legend: color swatch + class name (n=X)
+        data = [[Paragraph(f"<b>{title}</b>", style_n), ""]]
+        for entry in legend_entries:
+            class_name, color_bgr, count = entry[0], entry[1], entry[2]
+            color_hex = f"#{color_bgr[2]:02x}{color_bgr[1]:02x}{color_bgr[0]:02x}"
+            color_cell = Paragraph(f'<font color="{color_hex}">████</font>', style_n)
+            name_cell = Paragraph(f"{class_name} (n={count})", style_n)
+            data.append([color_cell, name_cell])
+        table = Table(data, colWidths=[col_width_mm * 0.15 * mm, col_width_mm * 0.85 * mm])
+        table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("SPAN", (0, 0), (1, 0)),
+                ("BACKGROUND", (0, 0), (1, 0), colors.HexColor("#f0f0f0")),
+            ])
+        )
+        return table
+    else:
+        # Material legend: color swatch + class name only
+        data = [[Paragraph(f"<b>{title}</b>", style_n), ""]]
+        for entry in legend_entries:
+            class_name, color_bgr = entry[0], entry[1]
+            color_hex = f"#{color_bgr[2]:02x}{color_bgr[1]:02x}{color_bgr[0]:02x}"
+            color_cell = Paragraph(f'<font color="{color_hex}">████</font>', style_n)
+            name_cell = Paragraph(class_name, style_n)
+            data.append([color_cell, name_cell])
+        table = Table(data, colWidths=[col_width_mm * 0.15 * mm, col_width_mm * 0.85 * mm])
+        table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("SPAN", (0, 0), (1, 0)),
+                ("BACKGROUND", (0, 0), (1, 0), colors.HexColor("#f0f0f0")),
+            ])
+        )
+        return table
+
+
+def _render_evidence_group_to_story(
+    story: list,
+    group: EvidenceGroup,
+    styles: Any,
+    mm: Any,
+    image_width_mm: float = EVIDENCE_GROUP_IMAGE_WIDTH_MM,
+) -> None:
+    """Render a single evidence group (3 images vertical) to the PDF story.
+
+    Each image displays its own source frame number and timestamp.
+    Crack Detection is always from the anchor (crack-positive) frame.
+    Material and Structural may come from supplemental nearest frames.
+    """
+    from reportlab.platypus import Image, Paragraph, Spacer, KeepTogether
+    from reportlab.lib.units import mm
+    from xml.sax.saxutils import escape
+
+    group_elements = []
+
+    # Group header with anchor (crack) frame info
+    timestamp_str = f"t={group.timestamp_seconds:.1f}s"
+    header_text = f"Frame {group.frame_index:06d}  |  {timestamp_str}"
+    group_elements.append(Paragraph(f"<b>{escape(header_text)}</b>", styles["Heading4"]))
+    group_elements.append(Spacer(1, 1 * mm))
+
+    # Determine source frame for each category
+    crack_source_frame = group.frame_index
+    crack_source_ts = group.timestamp_seconds
+    material_source_frame = group.material_source_frame
+    if material_source_frame is None and group.material_candidate is not None:
+        material_source_frame = group.material_candidate.frame_index
+    element_source_frame = group.element_source_frame
+    if element_source_frame is None and group.element_candidate is not None:
+        element_source_frame = group.element_candidate.frame_index
+
+    # Order: Crack Detection (top), Material Segmentation (middle), Structural Element Detection (bottom)
+    categories_order = [
+        ("crack", "Crack Detection", group.crack_candidate, crack_source_frame, crack_source_ts),
+        ("material", "Material Segmentation", group.material_candidate, material_source_frame, None),
+        ("element", "Structural Element Detection", group.element_candidate, element_source_frame, None),
+    ]
+
+    for cat_key, cat_label, candidate, source_frame, source_ts in categories_order:
+        if candidate and candidate.viz_path.is_file():
+            img = cv2.imread(str(candidate.viz_path), cv2.IMREAD_COLOR)
+            if img is not None:
+                h, w = img.shape[:2]
+                scaled_height = image_width_mm * h / max(w, 1)
+                group_elements.append(
+                    Image(
+                        str(candidate.viz_path),
+                        width=image_width_mm * mm,
+                        height=scaled_height * mm,
+                    )
+                )
+                group_elements.append(Spacer(1, 1 * mm))
+
+                # Label with source frame info
+                if source_frame is not None:
+                    if source_ts is not None:
+                        label_text = f"{cat_label} — Frame {source_frame:06d} | t={source_ts:.1f}s"
+                    else:
+                        label_text = f"{cat_label} — Frame {source_frame:06d} | t={candidate.timestamp_seconds:.1f}s"
+                else:
+                    label_text = cat_label
+                group_elements.append(Paragraph(f"<i>{escape(label_text)}</i>", styles["Italic"]))
+
+                # Legend for material and element
+                if cat_key == "material" and candidate:
+                    legend_entries = _generate_material_legend(candidate)
+                    # Diagnostic logging for material legend
+                    logger.info(
+                        "Material legend | source_frame=%s | classes=%s | legend_entries=%d",
+                        source_frame,
+                        candidate.classes,
+                        len(legend_entries),
+                    )
+                    group_elements.append(Spacer(1, 1 * mm))
+                    legend_table = _create_legend_table(legend_entries, "Material Segmentation Classes", image_width_mm)
+                    group_elements.append(legend_table)
+                elif cat_key == "element" and candidate:
+                    legend_entries = _generate_element_legend(candidate)
+                    if legend_entries:
+                        group_elements.append(Spacer(1, 1 * mm))
+                        legend_table = _create_legend_table(legend_entries, "Structural Element Classes", image_width_mm)
+                        group_elements.append(legend_table)
+
+                group_elements.append(Spacer(1, 2 * mm))
+            else:
+                group_elements.append(Paragraph(f"<i>{escape(cat_label)}: Image unreadable</i>", styles["Normal"]))
+                group_elements.append(Spacer(1, 2 * mm))
+        else:
+            # No suitable frame found anywhere — minimal fallback
+            group_elements.append(Paragraph(f"<i>{escape(cat_label)}: No detections in this inspection</i>", styles["Normal"]))
+            group_elements.append(Spacer(1, 2 * mm))
+
+    # Wrap in KeepTogether to try to keep on one page
+    story.append(KeepTogether(group_elements))
+
+
+def _render_additional_crack_page(
+    story: list,
+    group: EvidenceGroup,
+    styles: Any,
+    mm: Any,
+    image_width_mm: float = ADDITIONAL_CRACK_IMAGE_WIDTH_MM,
+) -> None:
+    """Render an additional crack-focused evidence page."""
+    from reportlab.platypus import Image, Paragraph, Spacer, KeepTogether
+    from reportlab.lib.units import mm
+    from xml.sax.saxutils import escape
+
+    if not group.crack_candidate or not group.crack_candidate.viz_path.is_file():
+        return
+
+    page_elements = []
+
+    # Header
+    timestamp_str = f"t={group.timestamp_seconds:.1f}s"
+    header_text = f"Crack Detail — Frame {group.frame_index:06d}  |  {timestamp_str}"
+    page_elements.append(Paragraph(f"<b>{escape(header_text)}</b>", styles["Heading3"]))
+    page_elements.append(Spacer(1, 4 * mm))
+
+    # Large crack image
+    img = cv2.imread(str(group.crack_candidate.viz_path), cv2.IMREAD_COLOR)
+    if img is not None:
+        h, w = img.shape[:2]
+        scaled_height = image_width_mm * h / max(w, 1)
+        page_elements.append(
+            Image(
+                str(group.crack_candidate.viz_path),
+                width=image_width_mm * mm,
+                height=scaled_height * mm,
+            )
+        )
+        page_elements.append(Spacer(1, 3 * mm))
+
+    # Crack metrics if available
+    # Try to load from crack candidate's metadata (we'd need to pass metrics)
+    # For now, show basic info
+    info_parts = [f"Frame: {group.frame_index:06d}", f"Timestamp: {group.timestamp_seconds:.1f}s"]
+    if group.crack_candidate.classes:
+        info_parts.append(f"Detections: {group.crack_candidate.num_detections}")
+    page_elements.append(Paragraph(escape(" | ".join(info_parts)), styles["Normal"]))
+    page_elements.append(Spacer(1, 6 * mm))
+
+    # Also show material and element for context at smaller size
+    for cat_key, cat_label, candidate in [
+        ("material", "Material Segmentation", group.material_candidate),
+        ("element", "Structural Element Detection", group.element_candidate),
+    ]:
+        if candidate and candidate.viz_path.is_file():
+            page_elements.append(Paragraph(f"<i>{escape(cat_label)} (context)</i>", styles["Italic"]))
+            page_elements.append(Spacer(1, 1 * mm))
+            img = cv2.imread(str(candidate.viz_path), cv2.IMREAD_COLOR)
+            if img is not None:
+                h, w = img.shape[:2]
+                scaled_height = (image_width_mm * 0.7) * h / max(w, 1)
+                page_elements.append(
+                    Image(
+                        str(candidate.viz_path),
+                        width=(image_width_mm * 0.7) * mm,
+                        height=scaled_height * mm,
+                    )
+                )
+                # Legend
+                if cat_key == "material":
+                    legend_entries = _generate_material_legend(candidate)
+                else:
+                    legend_entries = _generate_element_legend(candidate)
+                if legend_entries:
+                    page_elements.append(Spacer(1, 1 * mm))
+                    legend_table = _create_legend_table(legend_entries, f"{cat_label} Classes", image_width_mm * 0.7)
+                    page_elements.append(legend_table)
+            page_elements.append(Spacer(1, 4 * mm))
+
+    story.append(KeepTogether(page_elements))
 
 
 def _cell_text_lines(candidate: EvidenceCandidate) -> list[str]:
@@ -1397,6 +2205,10 @@ def _collect_visual_maps(
     frames without valid detections are excluded, near-duplicate observations
     are grouped (temporal + visual + bounding-box overlap) and represented by
     their sharpest frame, with no arbitrary per-category image cap.
+
+    Then builds evidence groups by matching frame_indices across categories,
+    selects representative groups via visual clustering, and prepares additional
+    crack-focused evidence pages.
     """
     pipeline: dict[str, Any] = {
         "crack_job_id": assessment.params.get("crack_job_id"),
@@ -1405,6 +2217,8 @@ def _collect_visual_maps(
         "element_output_dir": None,
         "material_output_dir": None,
         "evidence": {},
+        "evidence_groups": [],  # New: vertical evidence groups
+        "additional_crack_groups": [],  # New: additional crack pages
     }
 
     visual_maps: list[str] = []
@@ -1439,11 +2253,35 @@ def _collect_visual_maps(
 
             analysis_root = settings.saved_ai_analyses_dir / str(ai_analysis_id)
             frames_dir = analysis_root / "frames"
+
+            # Fetch material and element job IDs from saved analysis manifest
+            output_manifest = saved.get("output_manifest", {})
+            material_job_id = output_manifest.get("material_job_id")
+            element_job_id = output_manifest.get("element_job_id")
+
+            # Fetch material metrics from the material job's metrics_json
+            material_metrics: dict[int, dict[str, Any]] = {}
+            if material_job_id:
+                from ..core.database import get_job_record
+                job_row = get_job_record(str(material_job_id), db_path)
+                if job_row and job_row["metrics_json"]:
+                    try:
+                        metrics_data = json.loads(job_row["metrics_json"])
+                        # material_distributions_per_frame contains per-frame material distributions
+                        per_frame = metrics_data.get("material_distributions_per_frame", {})
+                        # Keep string keys (zero-padded) to match lookup in _build_candidates
+                        material_metrics = per_frame
+                    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                        logger.warning("Could not parse material metrics: %s", exc)
+
             category_specs = (
                 ("crack", ("crack",), ("crack",)),
                 ("element", ("element", "elements"), ("element", "elements")),
                 ("material", ("material", "materials"), ("material", "materials")),
             )
+
+            # Collect candidates for all three categories
+            all_candidates: dict[str, list[EvidenceCandidate]] = {}
 
             for category, category_keys, fallback_names in category_specs:
                 records: list[dict[str, Any]] = []
@@ -1474,7 +2312,10 @@ def _collect_visual_maps(
                     ai_analysis_id=ai_analysis_id,
                     db_path=db_path,
                     assessment=assessment,
+                    material_metrics=material_metrics if category == "material" else None,
                 )
+                all_candidates[category] = candidates
+
                 retained = [c for c in candidates if c.retained]
                 retained.sort(key=lambda c: (c.frame_index, c.frame_filename))
 
@@ -1527,12 +2368,130 @@ def _collect_visual_maps(
                     except Exception as exc:  # noqa: BLE001 - best effort artifact
                         logger.warning("Could not generate element contact sheet: %s", exc)
 
+            # -------------------------------------------------------------------
+            # Build evidence groups by matching frame_indices across categories
+            # -------------------------------------------------------------------
+            crack_candidates = all_candidates.get("crack", [])
+            material_candidates = all_candidates.get("material", [])
+            element_candidates = all_candidates.get("element", [])
+
+            evidence_groups = _build_evidence_groups(
+                crack_candidates, material_candidates, element_candidates, fps=fps or 30.0
+            )
+
+            # Select representative groups for main evidence section
+            representative_groups = _select_representative_groups(evidence_groups)
+
+            # Store evidence groups in pipeline for JSON output
+            pipeline["evidence_groups"] = [
+                {
+                    "frame_index": g.frame_index,
+                    "timestamp_seconds": round(g.timestamp_seconds, 3),
+                    "is_representative": g.is_representative,
+                    "selection_score": round(g.selection_score, 4),
+                    "categories_with_detections": g.get_categories_with_detections(),
+                    "material_source_frame": g.material_source_frame,
+                    "element_source_frame": g.element_source_frame,
+                    "crack": {
+                        "available": g.crack_candidate is not None,
+                        "valid": g.crack_candidate.valid if g.crack_candidate else False,
+                        "num_detections": g.crack_candidate.num_detections if g.crack_candidate else 0,
+                        "classes": g.crack_candidate.classes if g.crack_candidate else [],
+                        "confidences": [round(float(cf), 4) for cf in g.crack_candidate.confidences] if g.crack_candidate else [],
+                        "viz_path": str(g.crack_candidate.viz_path) if g.crack_candidate else None,
+                        "source_frame": g.frame_index,
+                        "source_timestamp": round(g.timestamp_seconds, 3),
+                    },
+                    "material": {
+                        "available": g.material_candidate is not None,
+                        "valid": g.material_candidate.valid if g.material_candidate else False,
+                        "num_detections": g.material_candidate.num_detections if g.material_candidate else 0,
+                        "classes": g.material_candidate.classes if g.material_candidate else [],
+                        "confidences": [round(float(cf), 4) for cf in g.material_candidate.confidences] if g.material_candidate else [],
+                        "viz_path": str(g.material_candidate.viz_path) if g.material_candidate else None,
+                        "source_frame": g.material_source_frame,
+                        "source_timestamp": round(g.material_candidate.timestamp_seconds, 3) if g.material_candidate else None,
+                    },
+                    "element": {
+                        "available": g.element_candidate is not None,
+                        "valid": g.element_candidate.valid if g.element_candidate else False,
+                        "num_detections": g.element_candidate.num_detections if g.element_candidate else 0,
+                        "classes": g.element_candidate.classes if g.element_candidate else [],
+                        "confidences": [round(float(cf), 4) for cf in g.element_candidate.confidences] if g.element_candidate else [],
+                        "viz_path": str(g.element_candidate.viz_path) if g.element_candidate else None,
+                        "source_frame": g.element_source_frame,
+                        "source_timestamp": round(g.element_candidate.timestamp_seconds, 3) if g.element_candidate else None,
+                    },
+                }
+                for g in representative_groups
+            ]
+
+            # Select additional crack-focused evidence groups
+            crack_metrics = _load_crack_metrics(category_dir) if "category_dir" in locals() else {}
+            # Get the crack category dir
+            crack_dir = analysis_root / "visual_results" / "crack"
+            if crack_dir.is_dir():
+                crack_metrics = _load_crack_metrics(crack_dir)
+            
+            additional_crack_groups = _select_additional_crack_evidence(
+                crack_candidates, material_candidates, element_candidates, crack_metrics, fps=fps or 30.0
+            )
+
+            # Exclude groups already selected as representatives
+            rep_frame_indices = {g.frame_index for g in representative_groups}
+            additional_crack_groups = [g for g in additional_crack_groups if g.frame_index not in rep_frame_indices]
+
+            pipeline["additional_crack_groups"] = [
+                {
+                    "frame_index": g.frame_index,
+                    "timestamp_seconds": round(g.timestamp_seconds, 3),
+                    "material_source_frame": g.material_source_frame,
+                    "element_source_frame": g.element_source_frame,
+                    "crack": {
+                        "available": g.crack_candidate is not None,
+                        "valid": g.crack_candidate.valid if g.crack_candidate else False,
+                        "num_detections": g.crack_candidate.num_detections if g.crack_candidate else 0,
+                        "classes": g.crack_candidate.classes if g.crack_candidate else [],
+                        "confidences": [round(float(cf), 4) for cf in g.crack_candidate.confidences] if g.crack_candidate else [],
+                        "viz_path": str(g.crack_candidate.viz_path) if g.crack_candidate else None,
+                        "source_frame": g.frame_index,
+                        "source_timestamp": round(g.timestamp_seconds, 3),
+                    },
+                    "material": {
+                        "available": g.material_candidate is not None,
+                        "valid": g.material_candidate.valid if g.material_candidate else False,
+                        "num_detections": g.material_candidate.num_detections if g.material_candidate else 0,
+                        "classes": g.material_candidate.classes if g.material_candidate else [],
+                        "confidences": [round(float(cf), 4) for cf in g.material_candidate.confidences] if g.material_candidate else [],
+                        "viz_path": str(g.material_candidate.viz_path) if g.material_candidate else None,
+                        "source_frame": g.material_source_frame,
+                        "source_timestamp": round(g.material_candidate.timestamp_seconds, 3) if g.material_candidate else None,
+                    },
+                    "element": {
+                        "available": g.element_candidate is not None,
+                        "valid": g.element_candidate.valid if g.element_candidate else False,
+                        "num_detections": g.element_candidate.num_detections if g.element_candidate else 0,
+                        "classes": g.element_candidate.classes if g.element_candidate else [],
+                        "confidences": [round(float(cf), 4) for cf in g.element_candidate.confidences] if g.element_candidate else [],
+                        "viz_path": str(g.element_candidate.viz_path) if g.element_candidate else None,
+                        "source_frame": g.element_source_frame,
+                        "source_timestamp": round(g.element_candidate.timestamp_seconds, 3) if g.element_candidate else None,
+                    },
+                }
+                for g in additional_crack_groups
+            ]
+
+            # For backward compatibility, visual_maps still contains individual retained images
+            # But the PDF renderer will use evidence_groups and additional_crack_groups
+
             logger.info(
                 "Visual evidence for assessment %s resolved from saved analysis %s: "
-                "%d image(s) across crack, element, and material outputs",
+                "%d evidence groups (%d representative, %d additional crack) across crack, element, and material outputs",
                 assessment.assessment_id,
                 ai_analysis_id,
-                len(visual_maps),
+                len(evidence_groups),
+                len(representative_groups),
+                len(additional_crack_groups),
             )
             return visual_maps, pipeline
 
@@ -1669,14 +2628,14 @@ def _canonical_evidence_category(image_path: Path) -> str | None:
 
 
 def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
-    """Render the inspection report as a dynamically paginated A4 PDF."""
+    """Render the inspection report as a dynamically paginated A4 PDF with vertical evidence groups."""
     try:
         from xml.sax.saxutils import escape
 
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import getSampleStyleSheet
         from reportlab.lib.units import mm
-        from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer
+        from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, KeepTogether, PageBreak
     except ImportError as exc:
         raise PdfUnavailableError(
             "reportlab is not installed; PDF reports are unavailable "
@@ -1753,6 +2712,25 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     story.append(_styled_table(factor_rows))
     story.append(Spacer(1, 8))
 
+    # ---------------------------------------------------------------------------
+    # Seismic Vulnerability Assessment Recommendations
+    # ---------------------------------------------------------------------------
+    story.append(Paragraph("Seismic Vulnerability Assessment Recommendations", styles["Heading2"]))
+    story.append(Paragraph(
+        "The following preliminary recommendations are generated based on the seismic vulnerability "
+        "assessment results, including the calculated vulnerability score, identified risk factors, "
+        "building profile information, and detected structural defects. These recommendations are "
+        "produced by AeroTwin AI and should not be considered a substitute for a professional "
+        "structural engineering assessment. Further evaluation by a qualified structural engineer "
+        "is strongly recommended for any critical decisions.",
+        styles["Normal"]
+    ))
+    story.append(Spacer(1, 4))
+    
+    for i, recommendation in enumerate(result.recommendations, 1):
+        story.append(Paragraph(f"<b>{i}.</b> {escape(recommendation)}", styles["Normal"]))
+    story.append(Spacer(1, 8))
+
     defect = result.defect_summary
     defect_rows = [
         ["Defect metric", "Value"],
@@ -1773,104 +2751,97 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     story.append(_styled_table(defect_rows))
     story.append(Spacer(1, 8))
 
-    story.append(Paragraph("Recommendations", styles["Heading2"]))
-    for recommendation in result.recommendations:
-        story.append(Paragraph(f"&bull; {escape(recommendation)}", styles["Normal"]))
-    story.append(Spacer(1, 8))
-
+    # ---------------------------------------------------------------------------
+    # Visual Evidence Section - Vertical Evidence Groups
+    # ---------------------------------------------------------------------------
     story.append(Paragraph("Visual Evidence from AI Models", styles["Heading2"]))
-    category_labels = {
-        "crack": "Crack Detection",
-        "element": "Structural Element Detection",
-        "material": "Material Segmentation",
-    }
-    categories_found: set[str] = set()
-    maps_embedded = 0
-    last_category: str | None = None
 
-    # Index evidence details by (category, frame_index) for enriched captions.
-    evidence_index: dict[str, dict[int, dict[str, Any]]] = {}
-    for category, entries in (summary.evidence_details or {}).items():
-        index: dict[int, dict[str, Any]] = {}
-        for entry in entries or []:
-            index[int(entry.get("frame_index", -1))] = entry
-        evidence_index[category] = index
+    pipeline = summary.pipeline or {}
+    evidence_groups = pipeline.get("evidence_groups", [])
+    additional_crack_groups = pipeline.get("additional_crack_groups", [])
 
-    for map_path in summary.visual_maps:
-        image_path = Path(map_path)
-        if not image_path.is_file():
-            logger.warning("Evidence image does not exist; skipping: %s", image_path)
-            continue
+    # Merge additional crack groups into the main evidence sequence
+    # (no separate "Additional Crack Detection Evidence" section)
+    all_evidence_groups = evidence_groups + additional_crack_groups
 
-        image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-        if image is None:
-            logger.warning("Evidence image is unreadable; skipping: %s", image_path)
-            continue
+    # Sort chronologically by timestamp, then frame_index
+    all_evidence_groups.sort(key=lambda g: (g.get("timestamp_seconds", 0), g.get("frame_index", 0)))
 
-        category = _canonical_evidence_category(image_path)
-        if category is None:
-            logger.warning("Evidence image has unknown category; skipping: %s", image_path)
-            continue
-
-        categories_found.add(category)
-        if category != last_category:
-            story.append(Paragraph(escape(category_labels[category]), styles["Heading3"]))
-            last_category = category
-
-        height, width = image.shape[:2]
-        scaled_height = VISUAL_MAP_WIDTH_MM * height / max(width, 1)
-        story.append(
-            Image(
-                str(image_path),
-                width=VISUAL_MAP_WIDTH_MM * mm,
-                height=scaled_height * mm,
-            )
-        )
-
-        frame_id = _extract_frame_id(image_path.name)
-        entry = evidence_index.get(category, {}).get(frame_id or -1, {}) if frame_id is not None else {}
-        parts = [image_path.name]
-        if frame_id is not None:
-            parts.append(f"frame {frame_id}")
-        ts = entry.get("timestamp_seconds")
-        if ts is not None:
-            parts.append(f"t={ts}s")
-        classes = entry.get("classes") or []
-        confs = entry.get("confidences") or []
-        if classes:
-            class_conf = ", ".join(
-                f"{label} {conf:.2f}" for label, conf in zip(classes, confs)
-            )
-            parts.append(f"[{class_conf}]")
-        story.append(
-            Paragraph(escape("Evidence image: " + " | ".join(parts)), styles["Italic"])
-        )
-        story.append(Spacer(1, 6))
-        maps_embedded += 1
-
-    # Check each canonical category exactly once. A category with no retained
-    # evidence (e.g. every element frame had no detection) shows a single
-    # unavailable message rather than empty-detection placeholder images.
-    for category, label in category_labels.items():
-        if category not in categories_found:
-            retained_count = 0
-            entries = (summary.evidence_details or {}).get(category) or []
-            for entry in entries:
-                if entry.get("retained"):
-                    retained_count += 1
-            detail = f" ({retained_count} retained candidate(s) before filtering)" if entries else ""
-            story.append(
-                Paragraph(
-                    f"{escape(label)} visualization unavailable for this assessment. "
-                    f"No valid {category.lower()} detection evidence was selected.{detail} "
-                    "Rerun the analysis to generate visual outputs.",
-                    styles["Normal"],
-                )
-            )
-            story.append(Spacer(1, 6))
-
-    if maps_embedded == 0:
+    if not all_evidence_groups:
         story.append(Paragraph("No AI evidence images were available.", styles["Normal"]))
+    else:
+        # Main Evidence Groups
+        story.append(Paragraph(
+            "Representative Evidence Groups (Crack Detection → Material Segmentation → Structural Element Detection)",
+            styles["Heading3"]
+        ))
+        story.append(Spacer(1, 4))
+
+        for i, group_data in enumerate(all_evidence_groups):
+            # Reconstruct EvidenceGroup from pipeline data
+            group = EvidenceGroup(
+                frame_index=group_data["frame_index"],
+                timestamp_seconds=group_data["timestamp_seconds"],
+                is_representative=group_data.get("is_representative", True),
+                selection_score=group_data.get("selection_score", 0.0),
+                material_source_frame=group_data.get("material_source_frame"),
+                element_source_frame=group_data.get("element_source_frame"),
+            )
+
+            # Reconstruct candidates from pipeline data
+            for cat_key in ("crack", "material", "element"):
+                cat_data = group_data.get(cat_key, {})
+                if cat_data.get("available") and cat_data.get("viz_path"):
+                    from pathlib import Path
+                    # Use the source frame for this category (may differ from crack frame)
+                    src_frame = cat_data.get("source_frame") or group_data["frame_index"]
+                    src_ts = cat_data.get("source_timestamp")
+                    if src_ts is None:
+                        src_ts = group_data["timestamp_seconds"]
+                    candidate = EvidenceCandidate(
+                        category=cat_key,
+                        frame_index=src_frame,
+                        timestamp_seconds=src_ts,
+                        frame_filename=Path(cat_data["viz_path"]).name,
+                        viz_path=Path(cat_data["viz_path"]),
+                        original_path=None,  # Not needed for PDF rendering
+                        num_detections=cat_data.get("num_detections", 0),
+                        classes=cat_data.get("classes", []),
+                        confidences=cat_data.get("confidences", []),
+                        valid=cat_data.get("valid", True),
+                    )
+                    setattr(group, f"{cat_key}_candidate", candidate)
+
+            _render_evidence_group_to_story(story, group, styles, mm)
+
+            # Add a small spacer between groups (let KeepTogether handle page breaks)
+            if i < len(all_evidence_groups) - 1:
+                story.append(Spacer(1, 4 * mm))
+
+        # Category availability summary
+        category_labels = {
+            "crack": "Crack Detection",
+            "element": "Structural Element Detection",
+            "material": "Material Segmentation",
+        }
+        categories_with_evidence = set()
+        for group_data in all_evidence_groups:
+            for cat_key in ("crack", "material", "element"):
+                if group_data.get(cat_key, {}).get("available"):
+                    categories_with_evidence.add(cat_key)
+
+        for category, label in category_labels.items():
+            if category not in categories_with_evidence:
+                story.append(Spacer(1, 8 * mm))
+                story.append(
+                    Paragraph(
+                        f"{escape(label)} visualization unavailable for this assessment. "
+                        "No valid detection evidence was found for this category. "
+                        "Rerun the analysis to generate visual outputs.",
+                        styles["Normal"],
+                    )
+                )
+                story.append(Spacer(1, 6))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     document = SimpleDocTemplate(
