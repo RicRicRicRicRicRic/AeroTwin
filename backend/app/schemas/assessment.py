@@ -19,7 +19,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .processing import JobStatus
 
@@ -187,6 +187,60 @@ class BuildingProfileCreate(BaseModel):
         max_length=2000,
         description="Supporting documentation reference (required for a retrofit to count).",
     )
+
+    # --- Normalise empty strings coming from form submissions -----------------
+    @field_validator(
+        "address",
+        "notes",
+        "ai_analysis_id",
+        "structural_system_notes",
+        "site_notes",
+        "irregularity_notes",
+        "retrofit_description",
+        "retrofit_documentation",
+        mode="before",
+    )
+    @classmethod
+    def _empty_optional_str(cls, value: Any) -> Any:
+        if value == "":
+            return None
+        return value
+
+    @field_validator(
+        "structural_system",
+        "ductility_class",
+        "site_class",
+        "liquefaction_susceptibility",
+        "irregularity_status",
+        "retrofit_status",
+        mode="before",
+    )
+    @classmethod
+    def _empty_optional_enum(cls, value: Any) -> Any:
+        if value == "":
+            return None
+        return value
+
+    @field_validator("retrofit_year", mode="before")
+    @classmethod
+    def _empty_retrofit_year(cls, value: Any) -> Any:
+        if value == "" or value is None:
+            return None
+        return value
+
+    @field_validator("num_stories", mode="before")
+    @classmethod
+    def _empty_num_stories(cls, value: Any) -> Any:
+        if value == "" or value is None:
+            return 1
+        return value
+
+    @field_validator("year_built", mode="before")
+    @classmethod
+    def _empty_year_built(cls, value: Any) -> Any:
+        if value == "":
+            return None
+        return value
 
 
 class BuildingProfileResponse(BuildingProfileCreate):

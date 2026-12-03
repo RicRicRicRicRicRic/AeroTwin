@@ -2262,7 +2262,6 @@ def _collect_visual_maps(
             # Fetch material metrics from the material job's metrics_json
             material_metrics: dict[int, dict[str, Any]] = {}
             if material_job_id:
-                from ..core.database import get_job_record
                 job_row = get_job_record(str(material_job_id), db_path)
                 if job_row and job_row["metrics_json"]:
                     try:

@@ -70,30 +70,33 @@ const RETROFIT_STATUS_OPTIONS = [
 function buildProfilePayload(form) {
   const year = Number(form.year_built);
   const retrofitYear = Number(form.retrofit_year);
+  const stories = Number(form.stories);
   return {
-    name: form.name,
-    address: form.address || undefined,
+    name: (form.name || '').trim(),
+    address: (form.address || '').trim() || undefined,
     year_built: Number.isFinite(year) ? year : undefined,
-    num_stories: Number(form.stories) || 1,
-    ai_analysis_id: form.ai_analysis_id || undefined,
+    num_stories: Number.isFinite(stories) && stories >= 1 ? Math.round(stories) : 1,
+    ai_analysis_id: (form.ai_analysis_id || '').trim() || undefined,
     // SVA v3 — Structural System
     structural_system: form.structural_system || undefined,
     ductility_class: form.ductility_class || undefined,
-    structural_system_notes: form.structural_system_notes || undefined,
+    structural_system_notes: (form.structural_system_notes || '').trim() || undefined,
     // SVA v3 — Site Conditions
     site_class: form.site_class || undefined,
     liquefaction_susceptibility: form.liquefaction_susceptibility || undefined,
-    site_notes: form.site_notes || undefined,
+    site_notes: (form.site_notes || '').trim() || undefined,
     // SVA v3 — Structural Irregularities
     irregularity_status: form.irregularity_status || undefined,
-    irregularities: form.irregularities || [],
-    irregularity_notes: form.irregularity_notes || undefined,
+    irregularities: Array.isArray(form.irregularities) ? form.irregularities : [],
+    irregularity_notes: (form.irregularity_notes || '').trim() || undefined,
     // SVA v3 — Seismic Retrofit Status
     retrofit_status: form.retrofit_status || undefined,
     retrofit_year:
-      Number.isFinite(retrofitYear) && retrofitYear > 0 ? retrofitYear : undefined,
-    retrofit_description: form.retrofit_description || undefined,
-    retrofit_documentation: form.retrofit_documentation || undefined,
+      Number.isFinite(retrofitYear) && retrofitYear >= 1800 && retrofitYear <= 2100
+        ? Math.round(retrofitYear)
+        : undefined,
+    retrofit_description: (form.retrofit_description || '').trim() || undefined,
+    retrofit_documentation: (form.retrofit_documentation || '').trim() || undefined,
   };
 }
 
@@ -217,17 +220,38 @@ export default function AssessmentView() {
 
   async function handleCreateProfile(e) {
     e.preventDefault();
-    setBusy(true);
     setError(null);
+    const name = (profileForm.name || '').trim();
+    const year = Number(profileForm.year_built);
+    if (!name) {
+      setError('Building name is required.');
+      return;
+    }
+    if (!Number.isFinite(year) || year < 1800 || year > 2100) {
+      setError('Enter a valid year built (1800–2100).');
+      return;
+    }
+    const stories = Number(profileForm.stories);
+    if (!Number.isFinite(stories) || stories < 1) {
+      setError('Number of stories must be at least 1.');
+      return;
+    }
+    setBusy(true);
     try {
       const created = await api.createBuildingProfile(buildProfilePayload(profileForm));
       setProfiles((prev) => [created, ...prev]);
       setSelectedProfileId(created.id);
       setStatusMessage(`Created profile: ${created.name}`);
-      // Refresh saved analyses so future profiles see the latest list.
       loadSavedAnalyses();
     } catch (err) {
-      setError(err.message);
+      const detail = err?.detail;
+      const message =
+        typeof detail === 'string'
+          ? detail
+          : Array.isArray(detail)
+          ? detail.map((d) => d?.msg || JSON.stringify(d)).join('; ')
+          : err?.message || 'Failed to save building profile.';
+      setError(message);
     } finally {
       setBusy(false);
     }
