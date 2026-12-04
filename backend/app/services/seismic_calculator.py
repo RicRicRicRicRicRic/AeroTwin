@@ -426,21 +426,18 @@ def _build_recommendations(
 ) -> list[str]:
     """Rule-based, deterministic recommendations for the report (SVA v3)."""
     recommendations: list[str] = [_BASE_RECOMMENDATIONS[classification]]
-    compliance = CodeCompliance(profile.code_compliance)
-    if compliance is CodeCompliance.NON_COMPLIANT:
+    # Calculate building age from year_built
+    current_year = 2025
+    building_age = current_year - profile.year_built if profile.year_built else 0
+    # Structural system recommendations (replaces legacy construction_type)
+    if profile.structural_system in (
+        StructuralSystem.UNREINFORCED_MASONRY,
+        StructuralSystem.REINFORCED_MASONRY,
+    ):
         recommendations.append(
-            "Design and implement a seismic retrofit to reach current code compliance."
+            f"Prioritise {profile.structural_system.value} elements for confinement or jacketing before other works."
         )
-    elif compliance in (CodeCompliance.PARTIALLY_COMPLIANT, CodeCompliance.UNKNOWN):
-        recommendations.append(
-            "Verify seismic-code compliance status and document any retrofit history."
-        )
-    construction = ConstructionType(profile.construction_type)
-    if construction in (ConstructionType.UNREINFORCED_MASONRY, ConstructionType.ADOBE):
-        recommendations.append(
-            f"Prioritise {construction.value} elements for confinement or jacketing before other works."
-        )
-    if profile.structure_age_years >= 40.0:
+    if building_age >= 40:
         recommendations.append(
             "Structure is 40+ years old: verify original drawings and assess material degradation."
         )
@@ -821,10 +818,6 @@ def _row_to_profile(row: Any) -> BuildingProfileResponse:
         notes=_row_get(row, "notes", None),
         ai_analysis_id=_row_get(row, "ai_analysis_id", None),
         created_at=datetime.fromisoformat(row["created_at"]),
-        # Legacy response-only fields.
-        structure_age_years=float(structure_age),
-        construction_type=_row_get(row, "construction_type", "unknown") or "unknown",
-        code_compliance=_row_get(row, "code_compliance", "unknown") or "unknown",
         # SVA v3 Building Profile factors.
         structural_system=_enum_or_none(
             StructuralSystem, _row_get(row, "structural_system", None)

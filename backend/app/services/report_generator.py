@@ -38,12 +38,121 @@ from .seismic_calculator import get_assessment, get_building_profile
 
 logger = logging.getLogger("aerotwin.reports")
 
-
 def _enum_value(value: Any) -> str:
     """Render an enum / string / None Building Profile field for the PDF table."""
     if value is None:
         return "-"
     return str(getattr(value, "value", value))
+
+
+# ---------------------------------------------------------------------------
+# Label mappings for Building Profile display (human-readable descriptions)
+# ---------------------------------------------------------------------------
+SITE_CLASS_LABELS: dict[str, str] = {
+    "a": "A – Hard Rock",
+    "b": "B – Rock",
+    "c": "C – Very Dense Soil / Soft Rock",
+    "d": "D – Stiff Soil",
+    "e": "E – Soft Soil",
+    "f": "F – Special Soil Conditions (requires site-specific evaluation)",
+    "unknown": "Unknown / Undocumented",
+}
+
+STRUCTURAL_SYSTEM_LABELS: dict[str, str] = {
+    "rc_moment_frame": "Reinforced Concrete Moment Frame",
+    "rc_shear_wall": "Reinforced Concrete Shear Wall System",
+    "dual_system": "Dual System (Frame + Shear Wall)",
+    "steel_moment_frame": "Steel Moment Frame",
+    "steel_braced_frame": "Steel Braced Frame",
+    "reinforced_masonry": "Reinforced Masonry",
+    "unreinforced_masonry": "Unreinforced Masonry Bearing Wall",
+    "other": "Other",
+    "unknown": "Unknown / Undocumented",
+}
+
+DUCTILITY_LABELS: dict[str, str] = {
+    "verified_ductile": "Verified Ductile",
+    "verified_non_ductile": "Verified Non-Ductile",
+    "unknown": "Unknown / Undocumented",
+}
+
+LIQUEFACTION_LABELS: dict[str, str] = {
+    "low": "Low",
+    "moderate": "Moderate",
+    "high": "High",
+    "unknown": "Unknown / Undocumented",
+}
+
+IRREGULARITY_STATUS_LABELS: dict[str, str] = {
+    "assessed_none": "Assessed – No Known Irregularities",
+    "irregularities_identified": "Irregularities Identified",
+    "unknown": "Unknown / Requires Verification",
+}
+
+RETROFIT_STATUS_LABELS: dict[str, str] = {
+    "comprehensive": "Comprehensive Seismic Retrofit",
+    "partial": "Partial Seismic Retrofit",
+    "none": "No Known Seismic Retrofit",
+    "unknown": "Unknown / Undocumented",
+}
+
+
+def _get_label(value: Any, label_map: dict[str, str]) -> str:
+    """Get human-readable label for an enum value using the provided label map."""
+    if value is None:
+        return "-"
+    enum_value = getattr(value, "value", value)
+    return label_map.get(str(enum_value), str(enum_value))
+
+
+def _site_class_label(value: Any) -> str:
+    """Get human-readable label for SiteClass enum."""
+    return _get_label(value, SITE_CLASS_LABELS)
+
+
+def _structural_system_label(value: Any) -> str:
+    """Get human-readable label for StructuralSystem enum."""
+    return _get_label(value, STRUCTURAL_SYSTEM_LABELS)
+
+
+def _ductility_label(value: Any) -> str:
+    """Get human-readable label for DuctilityClass enum."""
+    return _get_label(value, DUCTILITY_LABELS)
+
+
+def _liquefaction_label(value: Any) -> str:
+    """Get human-readable label for LiquefactionSusceptibility enum."""
+    return _get_label(value, LIQUEFACTION_LABELS)
+
+
+def _irregularity_status_label(value: Any) -> str:
+    """Get human-readable label for IrregularityStatus enum."""
+    return _get_label(value, IRREGULARITY_STATUS_LABELS)
+
+
+def _retrofit_status_label(value: Any) -> str:
+    """Get human-readable label for SeismicRetrofitStatus enum."""
+    return _get_label(value, RETROFIT_STATUS_LABELS)
+
+
+def _format_irregularities(irregularities: list[str] | None, irregularity_notes: str | None) -> str:
+    """Format user-confirmed structural irregularities for PDF display."""
+    if not irregularities:
+        return "None specified"
+    
+    parts = []
+    for irr in irregularities:
+        if irr.lower() == "other" and irregularity_notes:
+            parts.append(f"Other: {irregularity_notes}")
+        else:
+            parts.append(irr)
+    
+    # Add general notes if provided and not already used for "Other"
+    if irregularity_notes and "Other" not in irregularities:
+        parts.append(f"Notes: {irregularity_notes}")
+    
+    return "; ".join(parts)
+
 
 # ---------------------------------------------------------------------------
 # Near-duplicate filtering configuration
@@ -2664,16 +2773,15 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     profile_rows = [
         ["Field", "Value"],
         ["Building", building.name],
-        ["Age (years)", f"{building.structure_age_years:g}"],
-        ["Construction type", str(building.construction_type)],
+        ["Year Built", str(building.year_built) if building.year_built else "-"],
         ["Stories", str(building.num_stories)],
-        ["Code compliance", str(building.code_compliance)],
-        ["Structural system", _enum_value(building.structural_system)],
-        ["Ductility class", _enum_value(building.ductility_class)],
-        ["Site class", _enum_value(building.site_class)],
-        ["Liquefaction", _enum_value(building.liquefaction_susceptibility)],
-        ["Irregularities", _enum_value(building.irregularity_status)],
-        ["Seismic retrofit", _enum_value(building.retrofit_status)],
+        ["Structural System", _structural_system_label(building.structural_system)],
+        ["Ductility Class", _ductility_label(building.ductility_class)],
+        ["Site Class", _site_class_label(building.site_class)],
+        ["Liquefaction Susceptibility", _liquefaction_label(building.liquefaction_susceptibility)],
+        ["Irregularity Status", _irregularity_status_label(building.irregularity_status)],
+        ["Irregularities", _format_irregularities(building.irregularities, building.irregularity_notes)],
+        ["Seismic Retrofit Status", _retrofit_status_label(building.retrofit_status)],
         ["Notes", building.notes or "-"],
     ]
     story.append(Paragraph("Building Profile", styles["Heading2"]))

@@ -248,10 +248,6 @@ class BuildingProfileResponse(BuildingProfileCreate):
 
     id: str
     created_at: datetime
-    # Legacy response-only fields (not user inputs in v3, kept for old records).
-    structure_age_years: float = 0.0
-    construction_type: str = "unknown"
-    code_compliance: str = "unknown"
 
 
 class SeismicCalculationRequest(BaseModel):
