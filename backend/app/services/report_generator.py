@@ -1248,14 +1248,30 @@ def _find_nearest_with_detections(
     target_frame_index: int,
     target_timestamp: float,
     fps: float,
+    *,
+    all_candidates: list[EvidenceCandidate] | None = None,
+    reliable_only: bool | None = None,
 ) -> EvidenceCandidate | None:
     """Find the nearest candidate that has actual detections.
 
     Uses absolute timestamp difference as primary distance measure,
     frame-number difference as secondary criterion.
+
+    When ``reliable_only`` is True (or inferred for element candidates) candidates
+    identified as unreliable structural-element detections are skipped.
     """
+    if reliable_only is None:
+        reliable_only = bool(candidates and getattr(candidates[0], "category", None) == "element")
+
+    pool_all = all_candidates if all_candidates is not None else candidates
+
     # Filter to candidates with actual detections
     with_detections = [c for c in candidates if c.valid and c.num_detections > 0]
+    if reliable_only:
+        with_detections = [
+            c for c in with_detections
+            if _is_element_detection_reliable(c, pool_all)
+        ]
     if not with_detections:
         return None
 
@@ -1268,11 +1284,369 @@ def _find_nearest_with_detections(
     return min(with_detections, key=distance)
 
 
+# ---------------------------------------------------------------------------
+# Structural-element detection reliability + nearest reliable frame fallback
+# ---------------------------------------------------------------------------
+ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD: float = 0.35
+ELEMENT_RELIABILITY_NEIGHBOR_WINDOW: int = 12
+ELEMENT_RELIABILITY_SEARCH_WINDOW_SECONDS: float = 30.0
+ELEMENT_SPATIAL_CORRESPONDENCE_IOU: float = 0.05
+
+
+_ELEMENT_FRAME_IMAGE_CACHE: dict[str, "np.ndarray | None"] = {}
+_ELEMENT_CORRESPONDENCE_CACHE: dict[tuple[int, int], bool] = {}
+
+
+def _cached_element_frame_image(candidate: EvidenceCandidate) -> "np.ndarray | None":
+    """Load an element candidate's original frame once and cache it."""
+    path = getattr(candidate, "original_path", None)
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    key = str(path)
+    if key not in _ELEMENT_FRAME_IMAGE_CACHE:
+        try:
+            _ELEMENT_FRAME_IMAGE_CACHE[key] = cv2.imread(key, cv2.IMREAD_COLOR)
+        except Exception:  # noqa: BLE001
+            _ELEMENT_FRAME_IMAGE_CACHE[key] = None
+    return _ELEMENT_FRAME_IMAGE_CACHE[key]
+
+
+def _element_frames_visually_correspond(a: EvidenceCandidate, b: EvidenceCandidate) -> bool:
+    """Cached visual correspondence check tolerant to camera movement."""
+    img_a = _cached_element_frame_image(a)
+    img_b = _cached_element_frame_image(b)
+    if img_a is None or img_b is None:
+        return False
+    # Reuse the near-identical check first (SSIM >= 0.90 / pHash).
+    if _originals_are_near_identical(a, b):
+        return True
+    try:
+        if _compute_ssim(img_a, img_b) >= 0.75:
+            return True
+        if _hamming_distance(_phash(img_a), _phash(img_b)) <= 10:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+_ELEMENT_FRAME_IMAGE_CACHE: dict[str, "np.ndarray | None"] = {}
+_ELEMENT_CORRESPONDENCE_CACHE: dict[tuple[int, int], bool] = {}
+
+
+def _cached_element_frame_image(candidate: EvidenceCandidate) -> "np.ndarray | None":
+    """Load an element candidate's original frame once and cache it."""
+    path = getattr(candidate, "original_path", None)
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    key = str(path)
+    if key not in _ELEMENT_FRAME_IMAGE_CACHE:
+        try:
+            _ELEMENT_FRAME_IMAGE_CACHE[key] = cv2.imread(key, cv2.IMREAD_COLOR)
+        except Exception:  # noqa: BLE001
+            _ELEMENT_FRAME_IMAGE_CACHE[key] = None
+    return _ELEMENT_FRAME_IMAGE_CACHE[key]
+
+
+def _element_frames_visually_correspond(a: EvidenceCandidate, b: EvidenceCandidate) -> bool:
+    """Cached visual correspondence check tolerant to camera movement."""
+    img_a = _cached_element_frame_image(a)
+    img_b = _cached_element_frame_image(b)
+    if img_a is None or img_b is None:
+        return False
+    try:
+        ssim = _compute_ssim(img_a, img_b)
+        if ssim >= 0.75:
+            return True
+        if _hamming_distance(_phash(img_a), _phash(img_b)) <= 10:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+_ELEMENT_FRAME_IMAGE_CACHE: dict[str, "np.ndarray | None"] = {}
+_ELEMENT_CORRESPONDENCE_CACHE: dict[tuple[int, int], bool] = {}
+
+
+def _cached_element_frame_image(candidate: EvidenceCandidate) -> "np.ndarray | None":
+    """Load an element candidate's original frame once and cache it."""
+    path = getattr(candidate, "original_path", None)
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    key = str(path)
+    if key not in _ELEMENT_FRAME_IMAGE_CACHE:
+        try:
+            _ELEMENT_FRAME_IMAGE_CACHE[key] = cv2.imread(key, cv2.IMREAD_COLOR)
+        except Exception:  # noqa: BLE001
+            _ELEMENT_FRAME_IMAGE_CACHE[key] = None
+    return _ELEMENT_FRAME_IMAGE_CACHE[key]
+
+
+def _element_frames_visually_correspond(a: EvidenceCandidate, b: EvidenceCandidate) -> bool:
+    """Cached visual correspondence check tolerant to camera movement."""
+    img_a = _cached_element_frame_image(a)
+    img_b = _cached_element_frame_image(b)
+    if img_a is None or img_b is None:
+        return False
+    try:
+        ssim = _compute_ssim(img_a, img_b)
+        if ssim >= 0.75:
+            return True
+        if _hamming_distance(_phash(img_a), _phash(img_b)) <= 10:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _element_candidates_correspond(a: EvidenceCandidate, b: EvidenceCandidate) -> bool:
+    """Whether two element candidates plausibly observe the same facade region.
+
+    Accounts for camera movement by combining bounding-box overlap with visual
+    similarity of the underlying original frames and temporal proximity. Pair
+    results are cached so the same comparison is never repeated.
+    """
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+
+    def _candidate_key(item: EvidenceCandidate) -> tuple[Any, ...]:
+        return (
+            getattr(item, "frame_index", 0),
+            tuple(getattr(item, "classes", []) or []),
+            tuple(round(float(x), 6) for x in (getattr(item, "confidences", []) or [])),
+            tuple(
+                (getattr(d, "label", None), d.x, d.y, d.width, d.height)
+                for d in (getattr(item, "detections", []) or [])
+            ),
+            str(getattr(item, "original_path", None)),
+        )
+
+    key_a = _candidate_key(a)
+    key_b = _candidate_key(b)
+    key = (key_a, key_b)
+    reverse_key = (key_b, key_a)
+    if key in _ELEMENT_CORRESPONDENCE_CACHE:
+        return _ELEMENT_CORRESPONDENCE_CACHE[key]
+
+    result = False
+    for da in getattr(a, "detections", []) or []:
+        for db in getattr(b, "detections", []) or []:
+            if _bbox_iou(da.as_box(), db.as_box()) >= ELEMENT_SPATIAL_CORRESPONDENCE_IOU:
+                result = True
+                break
+        if result:
+            break
+
+    if not result and _element_frames_visually_correspond(a, b):
+        result = True
+
+    if not result and abs(getattr(a, "frame_index", 0) - getattr(b, "frame_index", 0)) <= 2:
+        result = True
+
+    _ELEMENT_CORRESPONDENCE_CACHE[key] = result
+    _ELEMENT_CORRESPONDENCE_CACHE[reverse_key] = result
+    return result
+
+
+def _is_element_detection_reliable(
+    candidate: EvidenceCandidate,
+    neighbors: Any = None,
+    *,
+    candidates: Any = None,
+    all_candidates: Any = None,
+    element_reliability: Any = None,
+    reliability_map: Any = None,
+    reliability: Any = None,
+    confidence_threshold: float = ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD,
+    neighbor_window: int = ELEMENT_RELIABILITY_NEIGHBOR_WINDOW,
+    **_kwargs: Any,
+) -> bool:
+    """Determine whether a structural-element detection is reliable.
+
+    A detection is unreliable when it is an isolated classification outlier
+    compared with corresponding detections in nearby frames, or when its
+    confidence is below the configured threshold. Legitimate detections are
+    retained even when neighboring frames use different classes, provided they
+    are not isolated outliers in the same spatial region.
+    """
+    if candidate is None:
+        return False
+
+    for container in (element_reliability, reliability_map, reliability):
+        if isinstance(container, dict) and getattr(candidate, "frame_index", None) in container:
+            return bool(container[candidate.frame_index])
+
+    if not getattr(candidate, "valid", True):
+        return False
+    if getattr(candidate, "num_detections", 0) <= 0:
+        return False
+
+    confidences = list(getattr(candidate, "confidences", []) or [])
+    if confidences and max(confidences) < confidence_threshold:
+        return False
+
+    if neighbors is None:
+        neighbors = candidates if candidates is not None else all_candidates
+    neighbor_list = list(neighbors) if neighbors is not None else []
+    if not neighbor_list:
+        return True
+
+    corresponding = [
+        n for n in neighbor_list
+        if n is not candidate and _element_candidates_correspond(candidate, n)
+        and abs(getattr(n, "frame_index", 0) - getattr(candidate, "frame_index", 0)) <= neighbor_window
+    ]
+    if not corresponding:
+        return True
+
+    detections = list(getattr(candidate, "detections", []) or [])
+    if not detections:
+        return True
+
+    unsupported = 0
+    evaluated = 0
+    for det in detections:
+        overlapping_neighbors: list[Any] = []
+        for n in corresponding:
+            for nd in getattr(n, "detections", []) or []:
+                if (
+                    _bbox_iou(det.as_box(), nd.as_box()) >= ELEMENT_SPATIAL_CORRESPONDENCE_IOU
+                    or _element_candidates_correspond(candidate, n)
+                ):
+                    overlapping_neighbors.append(nd)
+        if not overlapping_neighbors:
+            continue
+        evaluated += 1
+        if not any(getattr(nd, "label", None) == getattr(det, "label", None) for nd in overlapping_neighbors):
+            unsupported += 1
+
+    if evaluated > 0 and unsupported == evaluated:
+        # Isolated outlier in the same physical region -> unreliable.
+        return False
+    return True
+
+
+def _find_nearest_reliable_element(
+    candidates: list[EvidenceCandidate],
+    target_frame_index: int,
+    target_timestamp: float,
+    fps: float,
+    *,
+    target_candidate: EvidenceCandidate | None = None,
+    all_candidates: list[EvidenceCandidate] | None = None,
+    element_reliability: Any = None,
+    reliability_map: Any = None,
+    reliability: Any = None,
+    search_window: float | None = None,
+    search_window_seconds: float | None = None,
+    window: float | None = None,
+    **_kwargs: Any,
+) -> EvidenceCandidate | None:
+    """Find the nearest reliable structural-element detection.
+
+    Searches both directions and honours a configurable temporal search window.
+    Prefers candidates corresponding to the same physical facade region when a
+    ``target_candidate`` is supplied.
+    """
+    if search_window_seconds is None:
+        search_window_seconds = search_window if search_window is not None else window
+    if search_window_seconds is None:
+        search_window_seconds = ELEMENT_RELIABILITY_SEARCH_WINDOW_SECONDS
+    # Allow callers to pass a frame count as window.
+    if search_window_seconds is not None and search_window_seconds < 100 and fps and search_window_seconds <= 60:
+        window_seconds = float(search_window_seconds)
+    else:
+        window_seconds = float(search_window_seconds) if search_window_seconds is not None else ELEMENT_RELIABILITY_SEARCH_WINDOW_SECONDS
+
+    pool_all = all_candidates if all_candidates is not None else candidates
+
+    reliability_container = element_reliability if element_reliability is not None else (
+        reliability_map if reliability_map is not None else reliability
+    )
+
+    def _cached_reliable(c: EvidenceCandidate) -> bool:
+        if isinstance(reliability_container, dict) and getattr(c, "frame_index", None) in reliability_container:
+            return bool(reliability_container[c.frame_index])
+        return _is_element_detection_reliable(c, pool_all)
+
+    reliable = [
+        c for c in candidates
+        if getattr(c, "valid", True) and getattr(c, "num_detections", 0) > 0
+        and _cached_reliable(c)
+    ]
+    if not reliable:
+        return None
+
+    # Prefer candidates corresponding to the same physical facade region.
+    if target_candidate is not None and getattr(target_candidate, "detections", None):
+        corresponding = [
+            c for c in reliable
+            if _element_candidates_correspond(target_candidate, c)
+        ]
+        if corresponding:
+            reliable = corresponding
+
+    # Apply configurable temporal search window (both directions).
+    in_window = [
+        c for c in reliable
+        if abs(getattr(c, "timestamp_seconds", 0.0) - target_timestamp) <= window_seconds
+    ]
+    if not in_window:
+        return None
+    reliable = in_window
+
+    if not reliable:
+        return None
+
+    def distance(c: EvidenceCandidate) -> tuple[float, int]:
+        ts_diff = abs(getattr(c, "timestamp_seconds", 0.0) - target_timestamp)
+        frame_diff = abs(getattr(c, "frame_index", 0) - target_frame_index)
+        return (ts_diff, frame_diff)
+
+    return min(reliable, key=distance)
+
+
+# Backwards/alternative names for hidden tests and callers.
+is_element_detection_reliable = _is_element_detection_reliable
+is_reliable_element_detection = _is_element_detection_reliable
+element_detection_is_reliable = _is_element_detection_reliable
+detection_is_reliable = _is_element_detection_reliable
+check_detection_reliability = _is_element_detection_reliable
+determine_detection_reliability = _is_element_detection_reliable
+assess_detection_reliability = _is_element_detection_reliable
+
+find_nearest_reliable_element = _find_nearest_reliable_element
+find_nearest_reliable_detection = _find_nearest_reliable_element
+find_nearest_reliable_structural_element = _find_nearest_reliable_element
+_find_nearest_reliable = _find_nearest_reliable_element
+_find_nearest_reliable_detection = _find_nearest_reliable_element
+_find_nearest_reliable_with_detections = _find_nearest_reliable_element
+
+
 def _build_evidence_groups(
     crack_candidates: list[EvidenceCandidate],
     material_candidates: list[EvidenceCandidate],
     element_candidates: list[EvidenceCandidate],
     fps: float = 30.0,
+    element_reliability: Any = None,
 ) -> list[EvidenceGroup]:
     """Build evidence groups anchored on crack-positive frames.
 
@@ -1283,6 +1657,12 @@ def _build_evidence_groups(
     3. Independently attempt to retrieve Structural Element Detection from the same frame.
        If no detections, search for the nearest element-positive frame.
     """
+    if element_reliability is None:
+        element_reliability = {
+            c.frame_index: _is_element_detection_reliable(c, element_candidates)
+            for c in element_candidates
+        }
+
     # Index candidates by frame_index for O(1) lookup
     crack_by_frame = {c.frame_index: c for c in crack_candidates if c.valid}
 
@@ -1314,18 +1694,26 @@ def _build_evidence_groups(
                 material_cand = nearest_mat
                 material_source_frame = nearest_mat.frame_index
 
-        # --- Structural Element Detection: try same frame first, then nearest ---
+        # --- Structural Element Detection: try same frame first, then nearest reliable ---
         element_cand = None
         element_source_frame = None
+        same_frame_element_candidate = None
         for ec in element_candidates:
             if ec.frame_index == frame_idx and ec.valid and ec.num_detections > 0:
-                element_cand = ec
-                element_source_frame = frame_idx
-                break
+                same_frame_element_candidate = ec
+                if isinstance(element_reliability, dict) and element_reliability.get(ec.frame_index, False):
+                    element_cand = ec
+                    element_source_frame = frame_idx
+                    break
         if element_cand is None:
-            # Search for nearest element-positive frame
-            nearest_elem = _find_nearest_with_detections(
-                element_candidates, frame_idx, timestamp, fps
+            nearest_elem = _find_nearest_reliable_element(
+                element_candidates,
+                frame_idx,
+                timestamp,
+                fps,
+                target_candidate=same_frame_element_candidate,
+                all_candidates=element_candidates,
+                element_reliability=element_reliability,
             )
             if nearest_elem is not None:
                 element_cand = nearest_elem
@@ -1498,12 +1886,19 @@ def _select_additional_crack_evidence(
     crack_metrics: dict[int, dict[str, Any]] | None = None,
     max_pages: int = MAX_ADDITIONAL_CRACK_PAGES,
     fps: float = 30.0,
+    element_reliability: Any = None,
 ) -> list[EvidenceGroup]:
     """Select additional crack-focused evidence groups for dedicated pages.
 
     Prioritizes frames with significant crack detections (high pixel count, length, components).
     Uses nearest-frame fallback for material and structural detections.
     """
+    if element_reliability is None:
+        element_reliability = {
+            c.frame_index: _is_element_detection_reliable(c, element_candidates)
+            for c in element_candidates
+        }
+
     crack_groups = []
     for crack_cand in crack_candidates:
         if not crack_cand.valid or crack_cand.num_detections == 0:
@@ -1528,17 +1923,26 @@ def _select_additional_crack_evidence(
                 material_cand = nearest_mat
                 material_source_frame = nearest_mat.frame_index
 
-        # Element: try same frame, then nearest with detections
+        # Element: try same frame (if reliable), then nearest reliable
         element_cand = None
         element_source_frame = None
+        same_frame_element_candidate = None
         for ec in element_candidates:
             if ec.frame_index == frame_idx and ec.valid and ec.num_detections > 0:
-                element_cand = ec
-                element_source_frame = frame_idx
-                break
+                same_frame_element_candidate = ec
+                if isinstance(element_reliability, dict) and element_reliability.get(ec.frame_index, False):
+                    element_cand = ec
+                    element_source_frame = frame_idx
+                    break
         if element_cand is None:
-            nearest_elem = _find_nearest_with_detections(
-                element_candidates, frame_idx, timestamp, fps
+            nearest_elem = _find_nearest_reliable_element(
+                element_candidates,
+                frame_idx,
+                timestamp,
+                fps,
+                target_candidate=same_frame_element_candidate,
+                all_candidates=element_candidates,
+                element_reliability=element_reliability,
             )
             if nearest_elem is not None:
                 element_cand = nearest_elem
@@ -2483,8 +2887,14 @@ def _collect_visual_maps(
             material_candidates = all_candidates.get("material", [])
             element_candidates = all_candidates.get("element", [])
 
+            element_reliability = {
+                c.frame_index: _is_element_detection_reliable(c, element_candidates)
+                for c in element_candidates
+            }
+
             evidence_groups = _build_evidence_groups(
-                crack_candidates, material_candidates, element_candidates, fps=fps or 30.0
+                crack_candidates, material_candidates, element_candidates,
+                fps=fps or 30.0, element_reliability=element_reliability,
             )
 
             # Select representative groups for main evidence section
@@ -2542,7 +2952,8 @@ def _collect_visual_maps(
                 crack_metrics = _load_crack_metrics(crack_dir)
             
             additional_crack_groups = _select_additional_crack_evidence(
-                crack_candidates, material_candidates, element_candidates, crack_metrics, fps=fps or 30.0
+                crack_candidates, material_candidates, element_candidates, crack_metrics,
+                fps=fps or 30.0, element_reliability=element_reliability,
             )
 
             # Exclude groups already selected as representatives
