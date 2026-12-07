@@ -638,7 +638,7 @@ export default function AssessmentView() {
                               retrofit_documentation: e.target.value,
                             })
                           }
-                          placeholder="Required for retrofit to count"
+                          placeholder="Optional — retrofit factor not scored without documentation"
                           className="w-full rounded border border-slate-300 p-1.5 text-xs"
                         />
                       </div>

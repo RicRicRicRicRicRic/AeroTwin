@@ -472,6 +472,58 @@ def test_run_report_generation_writes_json_and_pdf(tmp_path: Path, db_path: Path
     assert findings["result"]["vulnerability_score"] == summary.result.vulnerability_score
 
 
+def test_report_generation_with_no_supporting_documents(tmp_path: Path, db_path: Path) -> None:
+    """Report generation works for a profile with none of the three optional documents."""
+    profile = create_building_profile(
+        BuildingProfileCreate(
+            name="No Docs Building",
+            year_built=1990,
+            num_stories=4,
+            structural_system_notes=None,
+            site_notes=None,
+            retrofit_documentation=None,
+            retrofit_status=SeismicRetrofitStatus.NONE,
+        ),
+        db_path,
+    )
+    crack_job_id = seed_crack_job(db_path, crack_rows())
+    params = SeismicCalculationRequest(profile_id=profile.id, crack_job_id=crack_job_id)
+    assessment_id = create_assessment(profile, params, db_path)
+    run_seismic_assessment_job(assessment_id, params, db_path)
+
+    request = ReportGenerateRequest(
+        assessment_id=assessment_id, report_format=ReportFormat.BOTH
+    )
+    report_id = report_generator.create_report(
+        assessment_id, ReportFormat.BOTH, db_path
+    )
+
+    run_report_generation(
+        report_id,
+        request,
+        db_path=db_path,
+        reports_root=tmp_path / "reports",
+        assessments_root=tmp_path / "assessments",
+    )
+
+    report = report_generator.get_report(report_id, db_path)
+    assert report is not None
+    assert report.status.value == "completed"
+    assert report.error is None
+    json_path = Path(report.json_path or "")
+    pdf_path = Path(report.pdf_path or "")
+    findings_path = Path(report.assessment_json_path or "")
+    assert json_path.is_file() and pdf_path.is_file() and findings_path.is_file()
+    assert pdf_path.read_bytes()[:5] == b"%PDF-"
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    summary = ReportSummary.model_validate(payload)
+    assert summary.building.name == "No Docs Building"
+    assert summary.building.structural_system_notes is None
+    assert summary.building.site_notes is None
+    assert summary.building.retrofit_documentation is None
+
+
 def test_run_report_generation_json_only(tmp_path: Path, db_path: Path) -> None:
     _, assessment_id = build_completed_assessment(db_path)
     request = ReportGenerateRequest(

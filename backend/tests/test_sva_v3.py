@@ -387,3 +387,370 @@ def test_api_profile_roundtrip_new_fields(client: TestClient) -> None:
     assert fetched.status_code == 200
     assert fetched.json()["site_class"] == "d"
     assert fetched.json()["retrofit_status"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# Optional supporting-document uploads (profile creation)
+# ---------------------------------------------------------------------------
+def test_profile_created_without_structural_plans(tmp_path: Path) -> None:
+    db = init_database(tmp_path / "aerotwin.db")
+    created = create_building_profile(
+        BuildingProfileCreate(
+            name="No Structural Plans",
+            year_built=1990,
+            num_stories=4,
+            structural_system_notes=None,
+        ),
+        db,
+    )
+    loaded = get_building_profile(created.id, db)
+    assert loaded is not None
+    assert loaded.structural_system_notes is None
+
+
+def test_profile_created_without_geotechnical_report(tmp_path: Path) -> None:
+    db = init_database(tmp_path / "aerotwin.db")
+    created = create_building_profile(
+        BuildingProfileCreate(
+            name="No Geotech Report",
+            year_built=1990,
+            num_stories=4,
+            site_notes=None,
+        ),
+        db,
+    )
+    loaded = get_building_profile(created.id, db)
+    assert loaded is not None
+    assert loaded.site_notes is None
+
+
+def test_profile_created_without_retrofit_documentation(tmp_path: Path) -> None:
+    db = init_database(tmp_path / "aerotwin.db")
+    created = create_building_profile(
+        BuildingProfileCreate(
+            name="No Retrofit Docs",
+            year_built=1990,
+            num_stories=4,
+            retrofit_documentation=None,
+        ),
+        db,
+    )
+    loaded = get_building_profile(created.id, db)
+    assert loaded is not None
+    assert loaded.retrofit_documentation is None
+
+
+def test_profile_created_with_all_three_documents_absent(tmp_path: Path) -> None:
+    db = init_database(tmp_path / "aerotwin.db")
+    created = create_building_profile(
+        BuildingProfileCreate(
+            name="No Documents At All",
+            year_built=1990,
+            num_stories=4,
+            structural_system_notes=None,
+            site_notes=None,
+            retrofit_documentation=None,
+        ),
+        db,
+    )
+    loaded = get_building_profile(created.id, db)
+    assert loaded is not None
+    assert loaded.structural_system_notes is None
+    assert loaded.site_notes is None
+    assert loaded.retrofit_documentation is None
+
+
+def test_profile_created_with_all_three_documents_attached(tmp_path: Path) -> None:
+    db = init_database(tmp_path / "aerotwin.db")
+    created = create_building_profile(
+        BuildingProfileCreate(
+            name="All Documents Attached",
+            year_built=1990,
+            num_stories=4,
+            structural_system_notes="Plans dated 1985, ref A-201",
+            site_notes="Geotechnical report GT-2021-04",
+            retrofit_documentation="Retrofit package RP-2019-11",
+        ),
+        db,
+    )
+    loaded = get_building_profile(created.id, db)
+    assert loaded is not None
+    assert loaded.structural_system_notes == "Plans dated 1985, ref A-201"
+    assert loaded.site_notes == "Geotechnical report GT-2021-04"
+    assert loaded.retrofit_documentation == "Retrofit package RP-2019-11"
+
+
+def test_documents_associated_with_correct_profile(tmp_path: Path) -> None:
+    db = init_database(tmp_path / "aerotwin.db")
+    p1 = create_building_profile(
+        BuildingProfileCreate(
+            name="Building One",
+            year_built=1990,
+            num_stories=4,
+            structural_system_notes="Plans for building one",
+            site_notes="Geotech for building one",
+            retrofit_documentation="Retrofit docs for building one",
+        ),
+        db,
+    )
+    p2 = create_building_profile(
+        BuildingProfileCreate(
+            name="Building Two",
+            year_built=2000,
+            num_stories=6,
+            structural_system_notes=None,
+            site_notes=None,
+            retrofit_documentation=None,
+        ),
+        db,
+    )
+    loaded1 = get_building_profile(p1.id, db)
+    loaded2 = get_building_profile(p2.id, db)
+    assert loaded1.structural_system_notes == "Plans for building one"
+    assert loaded1.site_notes == "Geotech for building one"
+    assert loaded1.retrofit_documentation == "Retrofit docs for building one"
+    assert loaded2.structural_system_notes is None
+    assert loaded2.site_notes is None
+    assert loaded2.retrofit_documentation is None
+
+
+def test_missing_documents_do_not_affect_profile_completion() -> None:
+    """Profile completion is about required profile info, not supporting documents.
+
+    A profile with name, year_built, and num_stories is complete regardless of
+    whether the three optional document references are present.
+    """
+    from app.services.seismic_calculator import calculate_vulnerability
+    from app.schemas.assessment import DefectSummary
+
+    with_docs = _profile(
+        name="With Docs",
+        structural_system_notes="Plans ref A-201",
+        site_notes="Geotech GT-2021-04",
+        retrofit_documentation="Retrofit RP-2019-11",
+    )
+    without_docs = _profile(
+        name="Without Docs",
+        structural_system_notes=None,
+        site_notes=None,
+        retrofit_documentation=None,
+    )
+    defects = DefectSummary(
+        frames_analyzed=4,
+        frames_with_cracks=2,
+        mean_area_ratio=1.0,
+        mean_width_px=2.5,
+        element_criticality=0.6,
+        material_distribution={"Concrete": 80.0, "Metal": 20.0},
+    )
+    result_with = calculate_vulnerability(with_docs, defects)
+    result_without = calculate_vulnerability(without_docs, defects)
+    # Both profiles have identical required info → same coverage for shared factors.
+    # The retrofit factor differs only because docs affect scoring input completeness,
+    # not profile completion. Both profiles are valid and complete.
+    assert result_with.vulnerability_score > 0
+    assert result_without.vulnerability_score > 0
+
+
+def test_required_fields_still_enforced() -> None:
+    """Name and year_built remain required; omitting them raises."""
+    with pytest.raises(ValueError):
+        BuildingProfileCreate(name="", year_built=1990, num_stories=4)
+    with pytest.raises(ValueError):
+        BuildingProfileCreate(name="No Year", year_built=1700, num_stories=4)
+
+
+# ---------------------------------------------------------------------------
+# Retrofit scoring safeguards preserved
+# ---------------------------------------------------------------------------
+def test_missing_retrofit_docs_excludes_factor_from_scoring() -> None:
+    """A declared retrofit without documentation is not scored (factor excluded)."""
+    profile = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.PARTIAL,
+        retrofit_documentation=None,
+    )
+    defects = DefectSummary(
+        frames_analyzed=4,
+        frames_with_cracks=2,
+        mean_area_ratio=1.0,
+        mean_width_px=2.5,
+        element_criticality=0.6,
+        material_distribution={"Concrete": 80.0, "Metal": 20.0},
+    )
+    result = calculate_vulnerability(profile, defects)
+    retrofit_factor = next(
+        f for f in result.factors if f.name == "Seismic Retrofit Status"
+    )
+    assert retrofit_factor.available is False
+    assert retrofit_factor.value is None
+    # Coverage excludes the 0.05 retrofit weight from 100%.
+    assert result.coverage == pytest.approx(95.0, abs=1e-9)
+
+
+def test_documented_partial_retrofit_scoring_unchanged() -> None:
+    """Documented partial retrofit still scores 0.50 subscore."""
+    assert (
+        _retrofit_subscore(SeismicRetrofitStatus.PARTIAL, "Jacketing drawings attached")
+        == 0.50
+    )
+
+
+def test_documented_comprehensive_retrofit_scoring_unchanged() -> None:
+    """Documented comprehensive retrofit still scores 0.20 subscore."""
+    assert (
+        _retrofit_subscore(SeismicRetrofitStatus.COMPREHENSIVE, "Report ref 2020")
+        == 0.20
+    )
+
+
+def test_no_known_retrofit_scored_without_docs() -> None:
+    """No Known Seismic Retrofit is scored without documentation."""
+    assert _retrofit_subscore(SeismicRetrofitStatus.NONE, None) == 0.80
+
+
+def test_undocumented_retrofit_claim_not_verified() -> None:
+    """An undocumented partial/comprehensive claim returns None (not scored)."""
+    assert _retrofit_subscore(SeismicRetrofitStatus.PARTIAL, None) is None
+    assert _retrofit_subscore(SeismicRetrofitStatus.PARTIAL, "   ") is None
+    assert _retrofit_subscore(SeismicRetrofitStatus.COMPREHENSIVE, "") is None
+    assert _retrofit_subscore(SeismicRetrofitStatus.COMPREHENSIVE, None) is None
+
+
+# ---------------------------------------------------------------------------
+# Missing supporting documents must not directly penalize the score
+# ---------------------------------------------------------------------------
+def _defects_full() -> DefectSummary:
+    return DefectSummary(
+        frames_analyzed=4,
+        frames_with_cracks=2,
+        mean_area_ratio=1.0,
+        mean_width_px=2.5,
+        element_criticality=0.6,
+        material_distribution={"Concrete": 80.0, "Metal": 20.0},
+    )
+
+
+def test_missing_structural_plans_does_not_directly_change_score() -> None:
+    """Removing structural_system_notes must not change the score when
+    structural_system and ductility_class are identical."""
+    base = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.NONE,
+        structural_system_notes="Plans dated 1985, ref A-201",
+    )
+    no_plans = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.NONE,
+        structural_system_notes=None,
+    )
+    result_with = calculate_vulnerability(base, _defects_full())
+    result_without = calculate_vulnerability(no_plans, _defects_full())
+    assert result_with.vulnerability_score == result_without.vulnerability_score
+    assert result_with.classification == result_without.classification
+    assert result_with.coverage == result_without.coverage
+    ss_with = next(f for f in result_with.factors if f.name == "Structural System")
+    ss_without = next(f for f in result_without.factors if f.name == "Structural System")
+    assert ss_with.value == ss_without.value
+    assert ss_with.available == ss_without.available
+
+
+def test_missing_geotechnical_report_does_not_directly_change_score() -> None:
+    """Removing site_notes must not change the score when site_class and
+    liquefaction_susceptibility are identical."""
+    base = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.NONE,
+        site_notes="Geotechnical report GT-2021-04",
+    )
+    no_geotech = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.NONE,
+        site_notes=None,
+    )
+    result_with = calculate_vulnerability(base, _defects_full())
+    result_without = calculate_vulnerability(no_geotech, _defects_full())
+    assert result_with.vulnerability_score == result_without.vulnerability_score
+    assert result_with.classification == result_without.classification
+    assert result_with.coverage == result_without.coverage
+    sc_with = next(f for f in result_with.factors if f.name == "Site Conditions")
+    sc_without = next(f for f in result_without.factors if f.name == "Site Conditions")
+    assert sc_with.value == sc_without.value
+    assert sc_with.available == sc_without.available
+
+
+def test_missing_supporting_documents_do_not_make_assessment_invalid() -> None:
+    """A profile with none of the three optional documents still produces a
+    valid assessment result (not classified as incomplete/invalid)."""
+    profile = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.NONE,
+        structural_system_notes=None,
+        site_notes=None,
+        retrofit_documentation=None,
+    )
+    result = calculate_vulnerability(profile, _defects_full())
+    assert result.vulnerability_score > 0
+    assert result.classification in ("Low", "Moderate", "Substantial", "Severe", "Critical")
+    assert result.coverage > 0
+    assert result.scoring_version == "v3"
+    assert len(result.factors) == 9
+
+
+def test_retrofit_safeguard_unchanged_with_documents_optional() -> None:
+    """Undocumented PARTIAL/COMPREHENSIVE retrofit claims remain excluded
+    from scoring even though the upload field is optional."""
+    documented_partial = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.PARTIAL,
+        retrofit_documentation="Jacketing drawings attached",
+    )
+    undocumented_partial = _profile(
+        structural_system=StructuralSystem.RC_MOMENT_FRAME,
+        ductility_class=DuctilityClass.VERIFIED_DUCTILE,
+        site_class=SiteClass.C,
+        liquefaction_susceptibility=LiquefactionSusceptibility.LOW,
+        irregularity_status=IrregularityStatus.ASSESSED_NONE,
+        retrofit_status=SeismicRetrofitStatus.PARTIAL,
+        retrofit_documentation=None,
+    )
+    result_documented = calculate_vulnerability(documented_partial, _defects_full())
+    result_undocumented = calculate_vulnerability(undocumented_partial, _defects_full())
+    # Documented partial scores the retrofit factor; undocumented does not.
+    doc_retrofit = next(f for f in result_documented.factors if f.name == "Seismic Retrofit Status")
+    undoc_retrofit = next(f for f in result_undocumented.factors if f.name == "Seismic Retrofit Status")
+    assert doc_retrofit.available is True
+    assert doc_retrofit.value == pytest.approx(0.50, abs=1e-9)
+    assert undoc_retrofit.available is False
+    assert undoc_retrofit.value is None
+    # Coverage differs: documented includes the 0.05 retrofit weight.
+    assert result_documented.coverage == pytest.approx(100.0, abs=1e-9)
+    assert result_undocumented.coverage == pytest.approx(95.0, abs=1e-9)

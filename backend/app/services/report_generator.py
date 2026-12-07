@@ -3221,6 +3221,9 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
         ["Irregularity Status", _irregularity_status_label(building.irregularity_status)],
         ["Irregularities", _format_irregularities(building.irregularities, building.irregularity_notes)],
         ["Seismic Retrofit Status", _retrofit_status_label(building.retrofit_status)],
+        ["Structural Plans", building.structural_system_notes or "Not Provided"],
+        ["Geotechnical Report", building.site_notes or "Not Provided"],
+        ["Seismic Retrofit Supporting Documentation", building.retrofit_documentation or "Not Provided"],
         ["Notes", building.notes or "-"],
     ]
     story.append(Paragraph("Building Profile", styles["Heading2"]))
