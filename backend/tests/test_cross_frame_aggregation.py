@@ -165,6 +165,136 @@ def test_bbox_iou_degenerate_box_is_zero() -> None:
 
 
 # ---------------------------------------------------------------------------
+# _bbox_iou from report_generator (used by seismic element tracking)
+# ---------------------------------------------------------------------------
+def test_bbox_iou_identical_boxes() -> None:
+    """Identical (x1, y1, x2, y2) boxes must have IoU = 1.0."""
+    from app.services.report_generator import _bbox_iou
+
+    assert _bbox_iou((10, 20, 50, 80), (10, 20, 50, 80)) == pytest.approx(1.0)
+
+
+def test_bbox_iou_non_overlapping_boxes() -> None:
+    """Non-overlapping boxes must have IoU = 0.0."""
+    from app.services.report_generator import _bbox_iou
+
+    assert _bbox_iou((0, 0, 10, 10), (50, 50, 60, 60)) == 0.0
+
+
+def test_bbox_iou_partial_overlap() -> None:
+    """Partially overlapping boxes must yield correct IoU."""
+    from app.services.report_generator import _bbox_iou
+
+    # Box A: (0, 0, 10, 10) area=100. Box B: (5, 5, 15, 15) area=100.
+    # Intersection: (5, 5, 10, 10) area=25. Union: 100+100-25=175. IoU=25/175.
+    from app.services.report_generator import _bbox_iou
+
+    assert _bbox_iou((0, 0, 10, 10), (5, 5, 15, 15)) == pytest.approx(25.0 / 175.0)
+
+
+def test_bbox_iou_zero_area_box() -> None:
+    """Zero-area boxes must not cause division-by-zero; IoU = 0.0."""
+    from app.services.report_generator import _bbox_iou
+
+    assert _bbox_iou((0, 0, 0, 10), (0, 0, 10, 10)) == 0.0
+    assert _bbox_iou((0, 0, 10, 0), (0, 0, 10, 10)) == 0.0
+    assert _bbox_iou((0, 0, 0, 0), (0, 0, 10, 10)) == 0.0
+
+
+def test_bbox_iou_xywh_format_conversion() -> None:
+    """(x, y, w, h) boxes converted via _xywh_to_x1y1x2y2 produce correct IoU."""
+    from app.services.report_generator import _bbox_iou
+    from app.services.seismic_calculator import _xywh_to_x1y1x2y2
+
+    # Box A: (x=0, y=0, w=10, h=10) → (0, 0, 10, 10)
+    # Box B: (x=5, y=0, w=10, h=10) → (5, 0, 15, 10)
+    # Intersection: (5, 0, 10, 10) area=50. Union: 100+100-50=150. IoU=50/150.
+    a = _xywh_to_x1y1x2y2((0, 0, 10, 10))
+    b = _xywh_to_x1y1x2y2((5, 0, 10, 10))
+    assert _bbox_iou(a, b) == pytest.approx(50.0 / 150.0)
+
+
+# ---------------------------------------------------------------------------
+# Cross-frame element deduplication using actual detection data format
+# ---------------------------------------------------------------------------
+def test_cross_frame_element_deduplication_prevents_double_counting() -> None:
+    """Same element in consecutive frames should be tracked once (IoU >= 0.30)."""
+    from app.services.seismic_calculator import (
+        _track_elements_across_frames,
+        ELEMENT_TRACK_IOU_THRESHOLD,
+    )
+
+    # Same physical element observed in frames 0, 1, 2 with overlapping boxes
+    frame_data = {
+        0: [
+            {
+                "class_index": 3,  # wall
+                "bbox": (100, 100, 50, 50),
+                "state": "intact",
+                "confidence": 0.9,
+            }
+        ],
+        1: [
+            {
+                "class_index": 3,  # wall - same element, shifted slightly
+                "bbox": (105, 105, 50, 50),
+                "state": "minor",
+                "confidence": 0.85,
+            }
+        ],
+        2: [
+            {
+                "class_index": 3,  # wall - same element, shifted further
+                "bbox": (110, 110, 50, 50),
+                "state": "moderate",
+                "confidence": 0.8,
+            }
+        ],
+    }
+
+    tracks = _track_elements_across_frames(frame_data, confidence_threshold=0.35)
+
+    # All three observations should form ONE track (same element across frames)
+    assert len(tracks) == 1
+    assert tracks[0]["frame_count"] == 3
+    assert tracks[0]["worst_state"] == "moderate"  # worst state across track
+
+
+def test_cross_frame_element_deduplication_low_confidence_excluded() -> None:
+    """Low-confidence detections should be excluded from tracking."""
+    from app.services.seismic_calculator import (
+        _track_elements_across_frames,
+        ELEMENT_TRACK_IOU_THRESHOLD,
+    )
+
+    frame_data = {
+        0: [
+            {
+                "class_index": 3,
+                "bbox": (100, 100, 50, 50),
+                "state": "intact",
+                "confidence": 0.20,  # below threshold
+            }
+        ],
+        1: [
+            {
+                "class_index": 3,
+                "bbox": (100, 100, 50, 50),
+                "state": "minor",
+                "confidence": 0.90,
+            }
+        ],
+    }
+
+    tracks = _track_elements_across_frames(frame_data, confidence_threshold=0.35)
+
+    # Frame 0 detection excluded (low confidence); frame 1 starts its own track
+    assert len(tracks) == 1
+    assert tracks[0]["frame_count"] == 1
+    assert tracks[0]["frames"] == [1]
+
+
+# ---------------------------------------------------------------------------
 # Deduplication
 # ---------------------------------------------------------------------------
 def test_dedup_merges_same_crack_across_frames() -> None:
@@ -499,3 +629,293 @@ def test_aggregate_endpoint_returns_409_for_pending_source(client: TestClient) -
 
 def test_get_aggregation_returns_404_for_unknown_id(client: TestClient) -> None:
     assert client.get("/api/processing/aggregations/does-not-exist").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Evidence group nearest-valid-frame selection acceptance tests
+# ---------------------------------------------------------------------------
+def _make_candidate(
+    frame_index: int,
+    category: str,
+    valid: bool = True,
+    num_detections: int = 1,
+    timestamp_seconds: float | None = None,
+    classes: list[str] | None = None,
+    confidences: list[float] | None = None,
+    viz_exists: bool = True,
+) -> "EvidenceCandidate":
+    from app.services.report_generator import EvidenceCandidate
+    from pathlib import Path
+    import tempfile
+
+    if timestamp_seconds is None:
+        timestamp_seconds = frame_index / 30.0
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="aerotwin_test_viz_"))
+    viz_path = tmp_dir / f"test_viz_{category}_{frame_index}.jpg"
+    if viz_exists:
+        viz_path.write_text("fake image")
+
+    return EvidenceCandidate(
+        frame_index=frame_index,
+        timestamp_seconds=timestamp_seconds,
+        frame_filename=f"frame_{frame_index:06d}.jpg",
+        original_path=tmp_dir / f"test_frame_{frame_index}.jpg",
+        viz_path=viz_path,
+        category=category,
+        valid=valid,
+        num_detections=num_detections,
+        classes=classes or [],
+        confidences=confidences or [],
+        sharpness=10.0,
+        group_id=None,
+        is_representative=False,
+        retained=True,
+        exclude_reason=None,
+    )
+
+
+def _cleanup_viz_files() -> None:
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    tmp_base = Path(tempfile.gettempdir())
+    for d in tmp_base.glob("aerotwin_test_viz_*"):
+        try:
+            shutil.rmtree(d)
+        except OSError:
+            pass
+
+
+def test_evidence_group_exact_frame_material_and_element_selected() -> None:
+    """Acceptance test 1: Anchor frame valid output is selected for both models."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        material_cands = [_make_candidate(50, "material", num_detections=3)]
+        element_cands = [_make_candidate(50, "element", num_detections=2)]
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.material_candidate is not None
+        assert g.material_source_frame == 50
+        assert g.element_candidate is not None
+        assert g.element_source_frame == 50
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_material_nearest_frame_fallback() -> None:
+    """Acceptance test 2: Material falls back to nearest valid frame."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        # Frame 50 material invalid; frame 49 material valid
+        material_cands = [
+            _make_candidate(49, "material", num_detections=3),
+            _make_candidate(50, "material", valid=False, num_detections=0),
+        ]
+        element_cands = []
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.material_candidate is not None
+        assert g.material_source_frame == 49
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_element_nearest_frame_fallback() -> None:
+    """Acceptance test 2b: Element falls back to nearest valid reliable frame."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        material_cands = []
+        # Frame 50 element invalid; frame 51 element valid and reliable
+        element_cands = [
+            _make_candidate(51, "element", num_detections=2, confidences=[0.90]),
+            _make_candidate(50, "element", valid=False, num_detections=0),
+        ]
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.element_candidate is not None
+        assert g.element_source_frame == 51
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_invalid_nearest_skipped_for_material() -> None:
+    """Acceptance test 3: Invalid nearest candidate is skipped; search continues."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        # Frame 49 material invalid; frame 48 material valid
+        material_cands = [
+            _make_candidate(48, "material", num_detections=3),
+            _make_candidate(49, "material", valid=False, num_detections=0),
+            _make_candidate(50, "material", valid=False, num_detections=0),
+        ]
+        element_cands = []
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.material_candidate is not None
+        assert g.material_source_frame == 48
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_multiple_invalid_material_skipped() -> None:
+    """Acceptance test 4: Multiple invalid candidates skipped until valid found."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        # Frames 47, 48, 49 material invalid; frame 46 material valid
+        material_cands = [
+            _make_candidate(46, "material", num_detections=3),
+            _make_candidate(47, "material", valid=False, num_detections=0),
+            _make_candidate(48, "material", valid=False, num_detections=0),
+            _make_candidate(49, "material", valid=False, num_detections=0),
+            _make_candidate(50, "material", valid=False, num_detections=0),
+        ]
+        element_cands = []
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.material_candidate is not None
+        assert g.material_source_frame == 46
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_independent_model_source_frames() -> None:
+    """Acceptance test 5: Material and element can select different source frames."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        # Material valid at frame 48
+        material_cands = [
+            _make_candidate(48, "material", num_detections=3),
+            _make_candidate(50, "material", valid=False, num_detections=0),
+        ]
+        # Element valid at frame 53
+        element_cands = [
+            _make_candidate(53, "element", num_detections=2, confidences=[0.90]),
+            _make_candidate(50, "element", valid=False, num_detections=0),
+        ]
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.material_source_frame == 48
+        assert g.element_source_frame == 53
+        assert g.material_source_frame != g.element_source_frame
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_no_valid_candidates_shows_unavailable() -> None:
+    """Acceptance test 6: No valid candidates after all frames checked."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        # All material candidates invalid
+        material_cands = [
+            _make_candidate(48, "material", valid=False, num_detections=0),
+            _make_candidate(49, "material", valid=False, num_detections=0),
+            _make_candidate(50, "material", valid=False, num_detections=0),
+        ]
+        # All element candidates invalid
+        element_cands = [
+            _make_candidate(48, "element", valid=False, num_detections=0),
+            _make_candidate(49, "element", valid=False, num_detections=0),
+            _make_candidate(50, "element", valid=False, num_detections=0),
+        ]
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.material_candidate is None
+        assert g.material_source_frame is None
+        assert g.element_candidate is None
+        assert g.element_source_frame is None
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_element_false_positive_skipped() -> None:
+    """Critical acceptance test: Frame 49 false positive skipped, frame 48 valid selected."""
+    from app.services.report_generator import _build_evidence_groups, _is_element_detection_reliable
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        material_cands = []
+        # Frame 50: no valid element
+        # Frame 49: element exists but unreliable (low confidence = false positive)
+        # Frame 48: element valid and reliable
+        element_cands = [
+            _make_candidate(48, "element", num_detections=2, confidences=[0.90]),
+            _make_candidate(49, "element", num_detections=1, confidences=[0.10]),  # below 0.35 threshold
+            _make_candidate(50, "element", valid=False, num_detections=0),
+        ]
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        assert g.element_candidate is not None
+        assert g.element_source_frame == 48, f"Expected frame 48, got {g.element_source_frame}"
+    finally:
+        _cleanup_viz_files()
+
+
+def test_evidence_group_material_correct_source_frame_label() -> None:
+    """Acceptance test 7: PDF displays actual source frame, not anchor frame."""
+    from app.services.report_generator import _build_evidence_groups
+
+    _cleanup_viz_files()
+    try:
+        crack_cands = [_make_candidate(50, "crack", num_detections=5)]
+        # Material at frame 48 only
+        material_cands = [_make_candidate(48, "material", num_detections=3)]
+        element_cands = []
+
+        groups = _build_evidence_groups(crack_cands, material_cands, element_cands)
+
+        assert len(groups) == 1
+        g = groups[0]
+        # Anchor is frame 50 but material comes from frame 48
+        assert g.material_source_frame == 48
+        assert g.material_candidate.frame_index == 48
+        assert g.material_candidate.timestamp_seconds == pytest.approx(48 / 30.0)
+    finally:
+        _cleanup_viz_files()

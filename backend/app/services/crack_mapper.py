@@ -37,7 +37,15 @@ from ..schemas.processing import (
     JobStatus,
 )
 from ..schemas.processing import CrackFrameMetrics
-from .defect_metrics import compute_crack_metrics, log_frame_metrics, summarize_crack_metrics
+from .defect_metrics import (
+    compute_crack_metrics,
+    log_frame_metrics,
+    summarize_crack_metrics,
+    validate_crack_mask,
+    MAX_CRACK_AREA_RATIO_PCT,
+    MAX_SINGLE_COMPONENT_RATIO_PCT,
+    MIN_CRACK_COMPONENT_PIXELS,
+)
 from .uav_preprocessor import list_run_frames
 
 logger = logging.getLogger("aerotwin.crack_mapper")
@@ -291,12 +299,15 @@ def run_crack_mapping_job(
         out_dir.mkdir(parents=True, exist_ok=False)
         frame_times: list[float] = []
         frame_metrics: list[CrackFrameMetrics] = []
+        frame_validations: list[dict[str, Any]] = []
         for frame_path in frames:
             image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
             if image is None:
                 raise RuntimeError(f"Unreadable frame image: {frame_path.name}")
             frame_timer = time.perf_counter()
-            crack_mask = detector.predict(image)
+            raw_mask = detector.predict(image)
+            validation = validate_crack_mask(raw_mask)
+            crack_mask = validation.refined_mask
             frame_times.append(time.perf_counter() - frame_timer)
             frame_id = frame_path.stem.removeprefix("frame_")
             mask_path = out_dir / f"crack_mask_{frame_id}.png"
@@ -313,6 +324,26 @@ def run_crack_mapping_job(
             if not cv2.imwrite(str(overlay_path), overlay):
                 raise RuntimeError(f"Failed to write crack overlay: {overlay_path}")
             frame_metrics.append(compute_crack_metrics(frame_path.name, crack_mask))
+            frame_validations.append(
+                {
+                    "frame_filename": frame_path.name,
+                    "frame_id": frame_id,
+                    "removed_noise_components": validation.removed_noise_components,
+                    "removed_noise_pixels": validation.removed_noise_pixels,
+                    "total_area_ratio_pct": validation.total_area_ratio_pct,
+                    "is_suspicious": validation.is_suspicious,
+                    "suspicious_components": validation.suspicious_components,
+                }
+            )
+            if validation.is_suspicious:
+                logger.warning(
+                    "Suspicious crack mask for frame %s: area_ratio=%.4f%%, "
+                    "noise_removed=%d components/%d pixels",
+                    frame_path.name,
+                    validation.total_area_ratio_pct,
+                    validation.removed_noise_components,
+                    validation.removed_noise_pixels,
+                )
         summary = summarize_crack_metrics(frame_metrics)
         log_frame_metrics(job_id, frame_metrics, db_path)
         processing_time = time.perf_counter() - timer
@@ -322,6 +353,13 @@ def run_crack_mapping_job(
                 {
                     "summary": summary.model_dump(mode="json"),
                     "frames": [row.model_dump(mode="json") for row in frame_metrics],
+                    "frame_validations": frame_validations,
+                    "crack_threshold_used": params.crack_threshold,
+                    "validation": {
+                        "min_component_pixels": MIN_CRACK_COMPONENT_PIXELS,
+                        "max_area_ratio_pct": MAX_CRACK_AREA_RATIO_PCT,
+                        "max_single_component_ratio_pct": MAX_SINGLE_COMPONENT_RATIO_PCT,
+                    },
                 },
                 indent=2,
             ),

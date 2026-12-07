@@ -10,9 +10,10 @@ Per-frame metrics are persisted to ``aerotwin.db`` (``frame_defect_metrics``).
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -21,6 +22,42 @@ from ..core.database import get_connection
 from ..schemas.processing import CrackFrameMetrics, CrackRunSummary
 
 logger = logging.getLogger("aerotwin.defects")
+
+#: Minimum connected-component area (pixels) to retain in a crack mask.
+#: Components smaller than this are treated as noise and removed.
+MIN_CRACK_COMPONENT_PIXELS: int = 10
+
+#: Maximum total crack area ratio (%) before a frame is flagged as suspicious.
+#: Frames exceeding this ratio are logged for review but not automatically
+#: filtered — broad regions may be legitimate cracking or may be false
+#: positives (pipes, conduits, wall seams, painted markings).
+MAX_CRACK_AREA_RATIO_PCT: float = 20.0
+
+#: Maximum single-component area ratio (%) before a component is flagged as
+#: suspiciously broad. Individual components above this threshold may indicate
+#: architectural features rather than structural cracks.
+MAX_SINGLE_COMPONENT_RATIO_PCT: float = 5.0
+
+
+@dataclass
+class CrackMaskValidation:
+    """Result of validating and refining a raw crack mask.
+
+    Attributes:
+        refined_mask: Boolean mask with insignificant noise removed.
+        removed_noise_components: Count of tiny components removed.
+        removed_noise_pixels: Total pixels removed as noise.
+        suspicious_components: List of large components flagged for review.
+        total_area_ratio_pct: Total crack area as percentage of image.
+        is_suspicious: True if the mask exceeds broad-area thresholds.
+    """
+
+    refined_mask: np.ndarray
+    removed_noise_components: int = 0
+    removed_noise_pixels: int = 0
+    suspicious_components: list[dict[str, Any]] = field(default_factory=list)
+    total_area_ratio_pct: float = 0.0
+    is_suspicious: bool = False
 
 
 def zhang_suen_thinning(binary_mask: np.ndarray) -> np.ndarray:
@@ -68,6 +105,74 @@ def zhang_suen_thinning(binary_mask: np.ndarray) -> np.ndarray:
                 image[delete] = 0
                 changed = True
     return image.astype(bool)
+
+
+def validate_crack_mask(mask: np.ndarray) -> CrackMaskValidation:
+    """Validate and refine a raw crack mask.
+
+    Removes insignificant noise (tiny connected components below
+    :data:`MIN_CRACK_COMPONENT_PIXELS`) and flags suspiciously broad regions
+    for review. Genuine thin cracks and elongated regions are preserved — no
+    automatic removal of vertical or linear features.
+
+    Args:
+        mask: Raw boolean crack mask from model prediction.
+
+    Returns:
+        :class:`CrackMaskValidation` with the refined mask and validation
+        flags for downstream review.
+    """
+    mask_bool = np.asarray(mask, dtype=bool)
+    total_pixels = int(mask_bool.size)
+    flags = CrackMaskValidation(refined_mask=mask_bool.copy())
+
+    if not mask_bool.any() or total_pixels == 0:
+        return flags
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask_bool.astype(np.uint8), connectivity=8
+    )
+
+    for comp in range(1, num_labels):
+        area = int(stats[comp, cv2.CC_STAT_AREA])
+        if area <= 0:
+            continue
+
+        if area < MIN_CRACK_COMPONENT_PIXELS:
+            # Remove insignificant noise (tiny speckles).
+            flags.refined_mask[labels == comp] = False
+            flags.removed_noise_components += 1
+            flags.removed_noise_pixels += area
+        else:
+            # Track larger components for potential review.
+            flags.suspicious_components.append(
+                {
+                    "component": comp,
+                    "area": area,
+                    "bbox": (
+                        int(stats[comp, cv2.CC_STAT_LEFT]),
+                        int(stats[comp, cv2.CC_STAT_TOP]),
+                        int(stats[comp, cv2.CC_STAT_WIDTH]),
+                        int(stats[comp, cv2.CC_STAT_HEIGHT]),
+                    ),
+                    "area_ratio_pct": round(100.0 * area / total_pixels, 4),
+                }
+            )
+
+    flags.total_area_ratio_pct = round(
+        100.0 * int(flags.refined_mask.sum()) / total_pixels, 4
+    )
+
+    if (
+        flags.total_area_ratio_pct > MAX_CRACK_AREA_RATIO_PCT
+        or any(
+            c["area_ratio_pct"] > MAX_SINGLE_COMPONENT_RATIO_PCT
+            for c in flags.suspicious_components
+        )
+    ):
+        flags.is_suspicious = True
+
+    return flags
 
 
 def compute_crack_metrics(frame_filename: str, crack_mask: np.ndarray) -> CrackFrameMetrics:

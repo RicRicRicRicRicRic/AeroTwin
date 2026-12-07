@@ -21,6 +21,12 @@ from app.main import app
 from app.models import crack_detector
 from app.models.base import MiniUNet, ModelLoadError, ModelWeightsMissingError
 from app.models.crack_detector import CRACK_CLASSES, CRACK_WEIGHTS_FILENAME, CrackDetector
+from app.services.defect_metrics import (
+    MAX_CRACK_AREA_RATIO_PCT,
+    MAX_SINGLE_COMPONENT_RATIO_PCT,
+    MIN_CRACK_COMPONENT_PIXELS,
+    validate_crack_mask,
+)
 
 FRAME_SHAPE: tuple[int, int] = (48, 64)  # h, w
 
@@ -121,3 +127,75 @@ def test_crack_threshold_is_monotonic() -> None:
 
     # A stricter threshold can only shrink the mask (never adds pixels).
     assert np.all(~strict | permissive)
+
+
+# ---------------------------------------------------------------------------
+# Crack mask validation (post-processing)
+# ---------------------------------------------------------------------------
+def test_validate_crack_mask_empty_mask() -> None:
+    """Empty mask should pass through unchanged, not flagged as suspicious."""
+    mask = np.zeros(FRAME_SHAPE, dtype=bool)
+    result = validate_crack_mask(mask)
+
+    assert np.array_equal(result.refined_mask, mask)
+    assert result.removed_noise_components == 0
+    assert result.removed_noise_pixels == 0
+    assert result.total_area_ratio_pct == 0.0
+    assert not result.is_suspicious
+
+
+def test_validate_crack_mask_thin_crack_preserved() -> None:
+    """A thin vertical crack (1-pixel wide line) should not be removed."""
+    mask = np.zeros(FRAME_SHAPE, dtype=bool)
+    mask[:, FRAME_SHAPE[1] // 2] = True  # Vertical line down the middle
+
+    result = validate_crack_mask(mask)
+
+    # The vertical line has many pixels (> MIN_CRACK_COMPONENT_PIXELS), so it's kept.
+    assert result.removed_noise_components == 0
+    assert np.array_equal(result.refined_mask, mask)
+    assert not result.is_suspicious
+
+
+def test_validate_crack_mask_tiny_noise_removed() -> None:
+    """Components smaller than MIN_CRACK_COMPONENT_PIXELS should be removed."""
+    mask = np.zeros(FRAME_SHAPE, dtype=bool)
+    # Add a tiny 3-pixel component (below MIN_CRACK_COMPONENT_PIXELS=10)
+    mask[5:8, 5:8] = True  # 3x3 = 9 pixels, below threshold of 10
+
+    result = validate_crack_mask(mask)
+
+    assert result.removed_noise_components == 1
+    assert result.removed_noise_pixels == 9
+    assert not result.refined_mask.any()  # All removed
+
+
+def test_validate_crack_mask_broad_region_flagged() -> None:
+    """A broad region exceeding MAX_SINGLE_COMPONENT_RATIO_PCT should be flagged."""
+    h, w = FRAME_SHAPE
+    mask = np.zeros(FRAME_SHAPE, dtype=bool)
+    # Fill a broad region exceeding the single-component threshold
+    mask[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4] = True
+
+    result = validate_crack_mask(mask)
+
+    # Broad region should be kept (not automatically removed) but flagged.
+    assert result.is_suspicious
+    assert any(
+        c["area_ratio_pct"] > MAX_SINGLE_COMPONENT_RATIO_PCT
+        for c in result.suspicious_components
+    )
+
+
+def test_validate_crack_mask_fragmented_crack_preserved() -> None:
+    """Multiple small crack segments (each above noise threshold) should be preserved."""
+    mask = np.zeros(FRAME_SHAPE, dtype=bool)
+    # Create several 15-pixel segments (above MIN_CRACK_COMPONENT_PIXELS=10)
+    for y in range(5, 20, 5):
+        mask[y : y + 3, 10 : 15] = True  # 3x5 = 15 pixels each
+
+    result = validate_crack_mask(mask)
+
+    assert result.removed_noise_components == 0
+    # All segments preserved
+    assert int(result.refined_mask.sum()) == int(mask.sum())

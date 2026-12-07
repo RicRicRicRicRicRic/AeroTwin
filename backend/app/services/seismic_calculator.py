@@ -502,11 +502,21 @@ def _build_recommendations(
             "Seismic retrofit status is undocumented: verify whether any structural "
             "strengthening has been performed (ordinary renovations do not qualify)."
         )
+    elif profile.retrofit_status in (
+        SeismicRetrofitStatus.PARTIAL,
+        SeismicRetrofitStatus.COMPREHENSIVE,
+    ) and not profile.retrofit_documentation:
+        recommendations.append(
+            f"Seismic retrofit status is declared as {profile.retrofit_status.value}, "
+            "but supporting documentation was not provided. This factor was excluded "
+            "from the vulnerability calculation, and the remaining available factor "
+            "weights were redistributed."
+        )
 
     # --- SVA v3: incomplete-coverage disclosure --------------------------
     if coverage < 100.0:
         recommendations.append(
-            f"Assessment coverage is {coverage:.2f}%: one or more factors were "
+            f"Scoring input completeness (coverage) is {coverage:.2f}%: one or more factors were "
             "unavailable and their weight was redistributed. Missing information is "
             "not evidence of a safe building; complete the profile for a full score."
         )
@@ -1067,12 +1077,142 @@ def list_assessments(
 # ---------------------------------------------------------------------------
 # Defect integration (frame metrics + element damage states)
 # ---------------------------------------------------------------------------
+#: IoU threshold for matching element components across consecutive frames.
+#: Used for cross-frame deduplication to prevent repeated observations of the
+#: same physical element from inflating damage-state counts.
+ELEMENT_TRACK_IOU_THRESHOLD: float = 0.30
+
+
+def _xywh_to_x1y1x2y2(box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Convert an ``(x, y, width, height)`` box to ``(x1, y1, x2, y2)`` corners.
+
+    This matches the format expected by :func:`report_generator._bbox_iou`.
+    """
+    x, y, w, h = box
+    return (x, y, x + w, y + h)
+
+
 def _state_for_density(density: float) -> str:
     """Map a crack-pixel density inside one element to its damage state."""
     for upper_bound, label in ELEMENT_DAMAGE_THRESHOLDS:
         if density < upper_bound:
             return label
     return ELEMENT_SEVERE_STATE
+
+
+def _load_element_confidences(
+    element_output_dir: Path,
+) -> dict[int, list[dict[str, Any]]]:
+    """Load per-frame element detection confidences from ``elements.json``.
+
+    Returns a mapping of frame index -> list of detection dicts with
+    ``label``, ``confidence``, and ``bbox`` (x, y, width, height).
+    """
+    elements_path = element_output_dir / "elements.json"
+    if not elements_path.is_file():
+        return {}
+    try:
+        data = json.loads(elements_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, TypeError) as exc:
+        logger.warning("Could not read element detections from %s: %s", elements_path, exc)
+        return {}
+    by_frame: dict[int, list[dict[str, Any]]] = {}
+    for item in data.get("frames", []):
+        frame_idx = item.get("frame_index")
+        if frame_idx is None:
+            frame_idx = _extract_frame_id(str(item.get("frame", "")))
+        if frame_idx is None:
+            continue
+        by_frame[int(frame_idx)] = item.get("elements", []) or []
+    return by_frame
+
+
+def _extract_frame_id(filename: str) -> int | None:
+    """Extract the trailing numeric frame identifier from a filename."""
+    import re
+
+    matches = re.findall(r"(\d+)", Path(filename).stem)
+    if not matches:
+        return None
+    try:
+        return int(matches[-1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _track_elements_across_frames(
+    frame_data: dict[int, list[dict[str, Any]]],
+    confidence_threshold: float = 0.35,
+) -> list[dict[str, Any]]:
+    """Track element instances across consecutive frames using IoU matching.
+
+    Groups component detections across frames into tracks. Each track
+    represents one physical element observed over one or more consecutive
+    frames. The worst damage state observed in the track is retained.
+
+    Args:
+        frame_data: Mapping of frame index -> list of component dicts, each
+            with ``class_index``, ``bbox`` (x, y, w, h), ``state``, and
+            optionally ``confidence``.
+        confidence_threshold: Detections below this confidence are excluded
+            from tracking.
+
+    Returns:
+        List of tracks, each with ``class_index``, ``worst_state``,
+        ``frame_count``, and ``frames`` list.
+    """
+    sorted_frames = sorted(frame_data.keys())
+    tracks: list[dict[str, Any]] = []
+
+    for frame_id in sorted_frames:
+        components = [
+            c for c in frame_data[frame_id]
+            if c.get("confidence", 1.0) >= confidence_threshold
+        ]
+        unmatched = list(components)
+
+        from .report_generator import _bbox_iou
+
+        for track in tracks:
+            if track["last_frame"] != frame_id - 1:
+                continue  # Only match consecutive frames
+            best_match = None
+            best_iou = 0.0
+            for i, comp in enumerate(unmatched):
+                if comp["class_index"] != track["class_index"]:
+                    continue
+                iou = _bbox_iou(
+                    _xywh_to_x1y1x2y2(track["last_bbox"]),
+                    _xywh_to_x1y1x2y2(comp["bbox"]),
+                )
+                if iou >= ELEMENT_TRACK_IOU_THRESHOLD and iou > best_iou:
+                    best_iou = iou
+                    best_match = i
+            if best_match is not None:
+                comp = unmatched.pop(best_match)
+                # Update track with worst damage state
+                state_order = ELEMENT_STATE_ORDER
+                if state_order.index(comp["state"]) > state_order.index(track["worst_state"]):
+                    track["worst_state"] = comp["state"]
+                track["last_bbox"] = comp["bbox"]
+                track["last_frame"] = frame_id
+                track["frames"].append(frame_id)
+                track["frame_count"] += 1
+
+        # Remaining unmatched components start new tracks
+        for comp in unmatched:
+            tracks.append(
+                {
+                    "class_index": comp["class_index"],
+                    "last_bbox": comp["bbox"],
+                    "last_frame": frame_id,
+                    "worst_state": comp["state"],
+                    "frames": [frame_id],
+                    "frame_count": 1,
+                }
+            )
+
+    return tracks
 
 
 def derive_element_damage_states(
@@ -1087,15 +1227,45 @@ def derive_element_damage_states(
     density selects the state (``<5 % intact, <15 % minor, <30 % moderate,
     else severe``). Frames missing from either run are skipped.
 
+    Cross-frame tracking prevents repeated observations of the same physical
+    element from inflating the damage-state histogram. Component detections
+    are matched across consecutive frames using IoU overlap
+    (:data:`ELEMENT_TRACK_IOU_THRESHOLD`); each track is counted once with
+    its worst observed damage state.
+
+    Detection confidence filtering: per-frame detections from
+    ``elements.json`` are used to exclude low-confidence observations
+    (threshold :data:`ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD`, imported
+    from the report generator configuration).
+
+    Classification rule: crack-pixel density inside an element mask indicates
+    observed surface cracking within that element's region. It does not
+    establish confirmed structural capacity or internal damage. Damage states
+    reflect observed crack overlap only, within AeroTwin AI's preliminary
+    assessment scope.
+
     Returns a state histogram, or ``None`` when nothing could be evaluated.
     """
+    from .report_generator import ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD
+
     if not element_output_dir.is_dir() or not crack_output_dir.is_dir():
         return None
+
+    conf_threshold = ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD
+    element_confidences = _load_element_confidences(element_output_dir)
+
     counts: dict[str, int] = {state: 0 for state in ELEMENT_STATE_ORDER}
-    evaluated = 0
+
+    # Collect per-frame component data with bounding boxes and damage states.
+    frame_data: dict[int, list[dict[str, Any]]] = {}
     for element_path in sorted(element_output_dir.glob("mask_*.png")):
-        frame_id = element_path.stem.removeprefix("mask_")
-        crack_path = crack_output_dir / f"crack_mask_{frame_id}.png"
+        frame_id_str = element_path.stem.removeprefix("mask_")
+        try:
+            frame_id = int(frame_id_str)
+        except ValueError:
+            continue
+
+        crack_path = crack_output_dir / f"crack_mask_{frame_id_str}.png"
         elements = cv2.imread(str(element_path), cv2.IMREAD_UNCHANGED)
         if elements is None or not crack_path.is_file():
             continue
@@ -1110,7 +1280,11 @@ def derive_element_damage_states(
                 cracks.shape,
             )
             continue
+
         crack_bool = cracks > 0
+        frame_confidences = element_confidences.get(frame_id, [])
+
+        frame_components: list[dict[str, Any]] = []
         for class_index in (int(value) for value in np.unique(elements) if value > 0):
             class_mask = (elements == class_index).astype(np.uint8)
             count, labels, stats, _ = cv2.connectedComponentsWithStats(
@@ -1120,12 +1294,58 @@ def derive_element_damage_states(
                 area = int(stats[component, cv2.CC_STAT_AREA])
                 if area <= 0:
                     continue
+                x = int(stats[component, cv2.CC_STAT_LEFT])
+                y = int(stats[component, cv2.CC_STAT_TOP])
+                w = int(stats[component, cv2.CC_STAT_WIDTH])
+                h = int(stats[component, cv2.CC_STAT_HEIGHT])
                 density = float(crack_bool[labels == component].mean())
-                counts[_state_for_density(density)] += 1
-                evaluated += 1
-    if evaluated == 0:
+                state = _state_for_density(density)
+
+                # Find matching detection confidence from elements.json
+                from .report_generator import _bbox_iou
+
+                conf = 1.0  # Default when no confidence data available
+                for det in frame_confidences:
+                    det_x = int(det.get("x", 0))
+                    det_y = int(det.get("y", 0))
+                    det_w = int(det.get("width", 0))
+                    det_h = int(det.get("height", 0))
+                    det_bbox = _xywh_to_x1y1x2y2((det_x, det_y, det_w, det_h))
+                    if _bbox_iou(_xywh_to_x1y1x2y2((x, y, w, h)), det_bbox) >= 0.30:
+                        conf = float(det.get("confidence", 1.0) or 1.0)
+                        break
+
+                frame_components.append(
+                    {
+                        "class_index": class_index,
+                        "bbox": (x, y, w, h),
+                        "state": state,
+                        "confidence": conf,
+                    }
+                )
+
+        if frame_components:
+            frame_data[frame_id] = frame_components
+
+    if not frame_data:
         return None
-    logger.info("Element damage states: %s (%d instances)", counts, evaluated)
+
+    # Track elements across frames and count each track once.
+    tracks = _track_elements_across_frames(frame_data, confidence_threshold=conf_threshold)
+
+    for track in tracks:
+        counts[track["worst_state"]] += 1
+
+    total_tracks = len(tracks)
+    if total_tracks == 0:
+        return None
+
+    logger.info(
+        "Element damage states (tracked): %s (%d tracks across %d frames)",
+        counts,
+        total_tracks,
+        len(frame_data),
+    )
     return counts
 
 
@@ -1136,40 +1356,123 @@ def derive_element_criticality(
     """Derive element criticality from ArchiVision classes and crack overlap.
 
     Returns a 0-1 subscore or None when no elements could be evaluated.
+
+    Uses the same cross-frame tracking and confidence filtering as
+    :func:`derive_element_damage_states` so that repeated observations of
+    the same physical element and low-confidence detections do not inflate
+    the criticality score.
     """
+    from .report_generator import ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD, _bbox_iou
+
     if not element_output_dir.is_dir() or not crack_output_dir.is_dir():
         return None
+
+    conf_threshold = ELEMENT_RELIABILITY_CONFIDENCE_THRESHOLD
     CRIT = {1: 0.20, 2: 0.20, 3: 0.85, 4: 0.55, 5: 0.55}
-    cracked_crits = []
-    evaluated = 0
+    element_confidences = _load_element_confidences(element_output_dir)
+
+    # Collect per-frame component data with bounding boxes and cracked flag.
+    frame_data: dict[int, list[dict[str, Any]]] = {}
     for element_path in sorted(element_output_dir.glob("mask_*.png")):
-        frame_id = element_path.stem.removeprefix("mask_")
-        crack_path = crack_output_dir / f"crack_mask_{frame_id}.png"
+        frame_id_str = element_path.stem.removeprefix("mask_")
+        try:
+            frame_id = int(frame_id_str)
+        except ValueError:
+            continue
+
+        crack_path = crack_output_dir / f"crack_mask_{frame_id_str}.png"
         elements = cv2.imread(str(element_path), cv2.IMREAD_UNCHANGED)
         if elements is None or not crack_path.is_file():
             continue
         cracks = cv2.imread(str(crack_path), cv2.IMREAD_UNCHANGED)
         if cracks is None or elements.shape != cracks.shape:
             continue
+
         crack_bool = cracks > 0
+        frame_confidences = element_confidences.get(frame_id, [])
+
+        frame_components: list[dict[str, Any]] = []
         for class_index in (int(v) for v in np.unique(elements) if v > 0):
             if class_index not in CRIT:
                 continue
             class_mask = (elements == class_index).astype(np.uint8)
-            count, labels, stats, _ = cv2.connectedComponentsWithStats(class_mask, connectivity=8)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                class_mask, connectivity=8
+            )
             for comp in range(1, count):
                 area = int(stats[comp, cv2.CC_STAT_AREA])
                 if area <= 0:
                     continue
+                x = int(stats[comp, cv2.CC_STAT_LEFT])
+                y = int(stats[comp, cv2.CC_STAT_TOP])
+                w = int(stats[comp, cv2.CC_STAT_WIDTH])
+                h = int(stats[comp, cv2.CC_STAT_HEIGHT])
                 density = float(crack_bool[labels == comp].mean())
-                evaluated += 1
-                if density > 0:
-                    cracked_crits.append(CRIT[class_index])
-    if evaluated == 0:
+
+                conf = 1.0
+                for det in frame_confidences:
+                    det_x = int(det.get("x", 0))
+                    det_y = int(det.get("y", 0))
+                    det_w = int(det.get("width", 0))
+                    det_h = int(det.get("height", 0))
+                    det_bbox = _xywh_to_x1y1x2y2((det_x, det_y, det_w, det_h))
+                    if _bbox_iou(_xywh_to_x1y1x2y2((x, y, w, h)), det_bbox) >= 0.30:
+                        conf = float(det.get("confidence", 1.0) or 1.0)
+                        break
+
+                frame_components.append(
+                    {
+                        "class_index": class_index,
+                        "bbox": (x, y, w, h),
+                        "state": "intact" if not density > 0 else "minor",
+                        "cracked": density > 0,
+                        "confidence": conf,
+                    }
+                )
+
+        if frame_components:
+            frame_data[frame_id] = frame_components
+
+    if not frame_data:
         return None
-    if not cracked_crits:
+
+    # Track elements across frames; each track counts once.
+    tracks = _track_elements_across_frames(frame_data, confidence_threshold=conf_threshold)
+
+    total_tracks = len(tracks)
+    if total_tracks == 0:
+        return None
+
+    # For each track, check if any observation was cracked.
+    tracked_crits: list[float] = []
+    for track in tracks:
+        cls = track["class_index"]
+        if cls not in CRIT:
+            continue
+        # Check if any frame in this track had a cracked observation.
+        track_cracked = False
+        for frame_id in track["frames"]:
+            for comp in frame_data.get(frame_id, []):
+                if (
+                    comp["class_index"] == cls
+                    and comp["confidence"] >= conf_threshold
+                    and _bbox_iou(
+                        _xywh_to_x1y1x2y2(comp["bbox"]),
+                        _xywh_to_x1y1x2y2(track["last_bbox"]),
+                    )
+                    >= ELEMENT_TRACK_IOU_THRESHOLD
+                    and comp["cracked"]
+                ):
+                    track_cracked = True
+                    break
+            if track_cracked:
+                break
+        if track_cracked:
+            tracked_crits.append(CRIT[cls])
+
+    if not tracked_crits:
         return 0.0
-    return _clamp01(float(sum(cracked_crits) / len(cracked_crits)))
+    return _clamp01(float(sum(tracked_crits) / len(tracked_crits)))
 
 
 def aggregate_defect_metrics(

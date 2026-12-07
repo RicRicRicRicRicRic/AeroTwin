@@ -1084,20 +1084,24 @@ def _build_candidates(
                 valid = True
                 num_detections = 1
         else:  # material
-            # Material segmentation always yields a per-frame overlay; treat as
-            # valid evidence and let visual/temporal dedup remove repetition.
-            valid = True
-            num_detections = 1
-            # Load material classes from metrics if available
+            # Material candidates are only valid when actual material
+            # segmentation results exist for this frame. A missing or empty
+            # material distribution means no meaningful segmentation output.
+            valid = False
+            num_detections = 0
             # Frame IDs in material_metrics are zero-padded 6-digit strings (e.g., '000060')
             frame_id_str = f"{frame_id:06d}"
             if material_metrics and frame_id_str in material_metrics:
                 frame_dist = material_metrics[frame_id_str]
                 # frame_dist is a dict of material_name -> percentage
+                has_material = False
                 for mat_name, pct in frame_dist.items():
                     if pct > 0:  # Include any detected material class
                         classes.append(mat_name)
                         confidences.append(1.0)  # No confidence for material segmentation
+                        has_material = True
+                valid = has_material
+                num_detections = 1 if has_material else 0
 
         # Original frame reference (for sharpness + visual comparison).
         original_path = None
@@ -1650,12 +1654,18 @@ def _build_evidence_groups(
 ) -> list[EvidenceGroup]:
     """Build evidence groups anchored on crack-positive frames.
 
-    For each qualifying crack-positive frame:
+    All AI outputs in a group should come from the same original source frame
+    when available. When the anchor frame lacks a valid output for a model,
+    the nearest valid frame is searched independently for material segmentation
+    and structural element detection. Each model selects its own nearest valid
+    source frame; they need not match the crack anchor frame.
+
     1. Retrieve its Crack Detection output.
-    2. Attempt to retrieve Material Segmentation from the same frame.
-       If no detections, search for the nearest material-positive frame.
-    3. Independently attempt to retrieve Structural Element Detection from the same frame.
-       If no detections, search for the nearest element-positive frame.
+    2. Retrieve Material Segmentation from the same frame if available;
+       otherwise find the nearest frame with valid material segmentation.
+    3. Retrieve Structural Element Detection from the same frame if available
+       (reliable); otherwise find the nearest frame with reliable element
+       detection.
     """
     if element_reliability is None:
         element_reliability = {
@@ -1674,10 +1684,19 @@ def _build_evidence_groups(
         if crack_cand is None or not crack_cand.valid or crack_cand.num_detections <= 0:
             continue
 
+        # Validate that the crack output image exists before creating a group.
+        if not crack_cand.viz_path.is_file():
+            logger.warning(
+                "Skipping evidence group for frame %d: crack visualization missing at %s",
+                frame_idx,
+                crack_cand.viz_path,
+            )
+            continue
+
         timestamp = crack_cand.timestamp_seconds
         original_path = crack_cand.original_path
 
-        # --- Material Segmentation: try same frame first, then nearest ---
+        # --- Material Segmentation: same frame first, then nearest valid ---
         material_cand = None
         material_source_frame = None
         for mc in material_candidates:
@@ -1686,7 +1705,6 @@ def _build_evidence_groups(
                 material_source_frame = frame_idx
                 break
         if material_cand is None:
-            # Search for nearest material-positive frame
             nearest_mat = _find_nearest_with_detections(
                 material_candidates, frame_idx, timestamp, fps
             )
@@ -1694,7 +1712,7 @@ def _build_evidence_groups(
                 material_cand = nearest_mat
                 material_source_frame = nearest_mat.frame_index
 
-        # --- Structural Element Detection: try same frame first, then nearest reliable ---
+        # --- Structural Element Detection: same frame first (reliable), then nearest reliable ---
         element_cand = None
         element_source_frame = None
         same_frame_element_candidate = None
@@ -1891,7 +1909,8 @@ def _select_additional_crack_evidence(
     """Select additional crack-focused evidence groups for dedicated pages.
 
     Prioritizes frames with significant crack detections (high pixel count, length, components).
-    Uses nearest-frame fallback for material and structural detections.
+    Material and structural element outputs use same-frame-first selection with nearest-valid-frame
+    fallback when the anchor frame lacks valid output for a model.
     """
     if element_reliability is None:
         element_reliability = {
@@ -1907,7 +1926,7 @@ def _select_additional_crack_evidence(
         frame_idx = crack_cand.frame_index
         timestamp = crack_cand.timestamp_seconds
 
-        # Material: try same frame, then nearest with detections
+        # Material: same frame first, then nearest valid
         material_cand = None
         material_source_frame = None
         for mc in material_candidates:
@@ -1923,7 +1942,7 @@ def _select_additional_crack_evidence(
                 material_cand = nearest_mat
                 material_source_frame = nearest_mat.frame_index
 
-        # Element: try same frame (if reliable), then nearest reliable
+        # Element: same frame first (if reliable), then nearest reliable
         element_cand = None
         element_source_frame = None
         same_frame_element_candidate = None
@@ -2013,6 +2032,11 @@ def _generate_material_legend(
     Returns list of (class_name, color_bgr) for ALL classes actually detected.
     Colors match the segmentation overlay exactly by using the same
     DMS46 model class index that render_material_overlay uses.
+    Only structural material classes (local index > 0) are included;
+    background classes such as sky, vegetation, soil, and water are mapped
+    to local class 0 and excluded from both the legend and the local material
+    distribution. This is by design: the material consistency factor only
+    considers structural materials.
     """
     if not material_candidate or not material_candidate.classes:
         return []
@@ -2233,7 +2257,7 @@ def _render_evidence_group_to_story(
     ]
 
     for cat_key, cat_label, candidate, source_frame, source_ts in categories_order:
-        if candidate and candidate.viz_path.is_file():
+        if candidate is not None and candidate.viz_path.is_file():
             img = cv2.imread(str(candidate.viz_path), cv2.IMREAD_COLOR)
             if img is not None:
                 h, w = img.shape[:2]
@@ -2279,11 +2303,10 @@ def _render_evidence_group_to_story(
 
                 group_elements.append(Spacer(1, 2 * mm))
             else:
-                group_elements.append(Paragraph(f"<i>{escape(cat_label)}: Image unreadable</i>", styles["Normal"]))
+                group_elements.append(Paragraph(f"<i>{escape(cat_label)}: Image unreadable for this frame</i>", styles["Normal"]))
                 group_elements.append(Spacer(1, 2 * mm))
         else:
-            # No suitable frame found anywhere — minimal fallback
-            group_elements.append(Paragraph(f"<i>{escape(cat_label)}: No detections in this inspection</i>", styles["Normal"]))
+            group_elements.append(Paragraph(f"<i>{escape(cat_label)}: No corresponding detection available for this frame.</i>", styles["Normal"]))
             group_elements.append(Spacer(1, 2 * mm))
 
     # Wrap in KeepTogether to try to keep on one page
@@ -2729,6 +2752,8 @@ def _collect_visual_maps(
         "crack_output_dir": None,
         "element_output_dir": None,
         "material_output_dir": None,
+        "source_video_filename": None,
+        "video_fps": None,
         "evidence": {},
         "evidence_groups": [],  # New: vertical evidence groups
         "additional_crack_groups": [],  # New: additional crack pages
@@ -2763,6 +2788,8 @@ def _collect_visual_maps(
                 )
 
             fps = _get_video_fps(source_video_filename, ai_analysis_id, db_path)
+            pipeline["source_video_filename"] = source_video_filename
+            pipeline["video_fps"] = fps
 
             analysis_root = settings.saved_ai_analyses_dir / str(ai_analysis_id)
             frames_dir = analysis_root / "frames"
@@ -3166,7 +3193,8 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
 
     story.append(
         Paragraph(
-            f"{escape(summary.application)} &ndash; Inspection Report",
+            f"{escape(summary.application)} &ndash; "
+            f"Preliminary Building Vulnerability Assessment Report",
             styles["Title"],
         )
     )
@@ -3199,6 +3227,51 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     story.append(_styled_table(profile_rows))
     story.append(Spacer(1, 8))
 
+    # Inspection metadata section
+    pipeline_meta = summary.pipeline or {}
+    source_video = pipeline_meta.get("source_video_filename")
+    video_fps = pipeline_meta.get("video_fps")
+    metadata_rows = [
+        ["Field", "Value"],
+        ["Assessment ID", escape(summary.assessment_id[:8])],
+        ["Report ID", escape(summary.report_id[:8])],
+        ["Generated", summary.generated_at.isoformat()],
+    ]
+    if source_video:
+        metadata_rows.append(["Source Video", escape(source_video)])
+    if video_fps:
+        metadata_rows.append(["Video Frame Rate", f"{video_fps:.2f} fps"])
+    # Frame count and duration from pipeline if available
+    evidence = pipeline_meta.get("evidence", {})
+    crack_entries = evidence.get("crack", [])
+    if crack_entries:
+        metadata_rows.append(["Frames Analyzed", str(len(crack_entries))])
+    # Scoring model version
+    result = summary.result
+    metadata_rows.append(["Scoring Model Version", escape(result.scoring_version or "unknown")])
+    # AI model versions from pipeline
+    ai_models = []
+    for job_key in ("crack_job_id", "element_job_id"):
+        job_val = pipeline_meta.get(job_key)
+        if job_val:
+            ai_models.append(f"{job_key}: {escape(str(job_val)[:8])}")
+    if ai_models:
+        metadata_rows.append(["AI Model Jobs", ", ".join(ai_models)])
+
+    story.append(Paragraph("Inspection Metadata", styles["Heading2"]))
+    story.append(_styled_table(metadata_rows))
+    story.append(Spacer(1, 8))
+
+    # Pixel measurement disclaimer
+    story.append(Paragraph(
+        "<i>Note: Crack width and crack length measurements are reported in image-space "
+        "pixels. Physical crack dimensions (millimetres, centimetres) require appropriate "
+        "image calibration (e.g., a known reference scale in the frame) and independent "
+        "verification. AeroTwin AI does not perform physical calibration.</i>",
+        styles["Normal"],
+    ))
+    story.append(Spacer(1, 8))
+
     result = summary.result
     story.append(Paragraph("Seismic Vulnerability Assessment", styles["Heading2"]))
     story.append(
@@ -3211,23 +3284,39 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     story.append(
         Paragraph(
             f"Scoring model: {escape(result.scoring_version)} &nbsp;|&nbsp; "
-            f"Coverage: {result.coverage:.2f}%",
+            f"Scoring Input Completeness: {result.coverage:.2f}%",
             styles["Normal"],
         )
     )
     factor_rows = [
-        ["Factor", "Value", "Weight", "Contribution"],
+        ["Factor", "Value", "Weight", "Norm. Weight", "Contribution"],
         *[
             [
                 factor.name,
                 "n/a" if factor.value is None else f"{factor.value:.4f}",
                 f"{factor.weight:.4f}",
+                "n/a" if factor.normalized_weight is None else f"{factor.normalized_weight:.4f}",
                 "n/a" if factor.contribution is None else f"{factor.contribution:.4f}",
             ]
             for factor in result.factors
         ],
     ]
     story.append(_styled_table(factor_rows))
+    story.append(Spacer(1, 4))
+
+    # Explanatory note about weight redistribution and retrofit documentation.
+    unavailable = [f for f in result.factors if not f.available]
+    if unavailable:
+        factor_names = ", ".join(f.name for f in unavailable)
+        story.append(
+            Paragraph(
+                f"<i>Note: The following scoring inputs were unavailable and their "
+                f"weights were redistributed across the remaining factors: {factor_names}. "
+                f"A declared retrofit status without supporting documentation is treated "
+                f"as unavailable. Scoring Input Completeness = {result.coverage:.2f}%.</i>",
+                styles["Normal"],
+            )
+        )
     story.append(Spacer(1, 8))
 
     # ---------------------------------------------------------------------------
@@ -3236,7 +3325,7 @@ def _render_pdf(summary: ReportSummary, output_path: Path) -> None:
     story.append(Paragraph("Seismic Vulnerability Assessment Recommendations", styles["Heading2"]))
     story.append(Paragraph(
         "The following preliminary recommendations are generated based on the seismic vulnerability "
-        "assessment results, including the calculated vulnerability score, identified risk factors, "
+        "assessment results, including the calculated vulnerability score, identified vulnerability-related factors, "
         "building profile information, and detected structural defects. These recommendations are "
         "produced by AeroTwin AI and should not be considered a substitute for a professional "
         "structural engineering assessment. Further evaluation by a qualified structural engineer "
